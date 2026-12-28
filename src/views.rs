@@ -1,0 +1,1630 @@
+//! What the menu bar, the dock and the panels look like. A view paints itself and, in the same pass, writes down what
+//! can be clicked, so the two cannot disagree.
+use crate::app::{Found, Panel, State};
+use crate::apps::Shape;
+use crate::dock;
+use crate::gfx::{rect, Align::*, Painter, Rect, Rgba};
+use crate::query;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    Start,
+    Spotlight,
+    Home,
+    /// Every window out of the way, or back.
+    Desktop,
+    Quick,
+    System,
+    /// The menu of the program in front.
+    Front,
+    App(String),
+    /// A page of the Windows settings, a folder or a program.
+    Go(&'static str),
+    OpenNew(String),
+    Admin(String),
+    Pin(String),
+    Focus(isize),
+    Close(isize),
+    CloseAll(String),
+    /// All its windows side by side.
+    Windows(String),
+    /// Coloured buttons or those of Windows.
+    Buttons(String),
+    Hide(String),
+    Reveal(String),
+    EmptyBin,
+    Pick(usize),
+    Toggle,
+    Next,
+    Previous,
+    Seek,
+    Volume,
+    Mute,
+    Brightness,
+    /// What uses the memory and what starts with Windows.
+    Memory,
+    Starter(usize),
+    /// A menu of the program in front, and a line of it.
+    BarMenu(usize),
+    BarLine(usize),
+    Activity,
+    /// The network, looked after: page, range, one column of the graph, a program.
+    Network,
+    Tab(usize),
+    Range(usize),
+    Column(usize),
+    Scan,
+    Block(String),
+    BlockAll,
+    StopLinux,
+    /// A window nobody used for a while.
+    CloseIdle(isize),
+    Timer(u64),
+    TimerStop,
+    Wifi,
+    Bluetooth,
+    Refresh,
+    Dark,
+    NightLight,
+    Taskbar,
+    Power(usize),
+    Month(i32),
+    Lock,
+    Sleep,
+    Restart,
+    ShutDown,
+    Settings,
+    /// The file with everything that has no switch.
+    File,
+    Set(Opt),
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Opt {
+    Size(u8),
+    Magnify,
+    AutoHide,
+    FullScreen,
+    Corners,
+    Lights,
+    Nap,
+    Ready,
+    Load,
+    Net,
+    /// Short messages about the network.
+    Tell,
+    Clock,
+    Calendar,
+    System,
+    Music,
+    Ai,
+    Side,
+    Accent(usize),
+    Profile(usize),
+    Font(i8),
+    Keys,
+    Gestures,
+    Login,
+}
+
+const ACTIVITY: f32 = 470.0;
+const NETWORK: f32 = 540.0;
+const UP: u32 = 0xff9f0a;
+
+/// Windows in the list of those nobody uses.
+pub const IDLE: usize = 4;
+
+/// Small, medium and large icons in the dock.
+pub const SIZES: [f32; 3] = [36.0, 44.0, 54.0];
+
+impl Act {
+    pub fn slides(&self) -> bool {
+        matches!(self, Act::Seek | Act::Volume | Act::Brightness)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub text: Rgba,
+    pub accent: Rgba,
+    pub on_accent: Rgba,
+    pub tint: Rgba,
+    /// Of the menu bar and the dock, which show more of what is behind them.
+    pub thin: Rgba,
+    pub rim: Rgba,
+}
+
+pub const WARN: Rgba = Rgba(1.0, 0.62, 0.2, 1.0);
+pub const GOOD: Rgba = Rgba(0.3, 0.8, 0.48, 1.0);
+pub const BAD: Rgba = Rgba(0.95, 0.33, 0.33, 1.0);
+
+pub const ACCENTS: [u32; 8] = [0x0a84ff, 0xbf5af2, 0xff375f, 0xff453a, 0xff9f0a, 0xffd60a, 0x32d74b, 0x8e8e93];
+
+impl Theme {
+    pub fn new(dark: bool, clear: bool, accent: usize) -> Theme {
+        let see = |a: f32| if clear { a } else { 1.0 };
+        let accent = ACCENTS[accent.min(ACCENTS.len() - 1)];
+        let on_accent = Rgba::hex(if [0xffd60a, 0x32d74b, 0xff9f0a].contains(&accent) { 0x1d1d1f } else { 0xffffff });
+        let accent = Rgba::hex(accent);
+        match dark {
+            true => Theme { text: Rgba::hex(0xf5f5f7), accent, on_accent, tint: Rgba::hex(0x1e1e20).a(see(0.74)), thin: Rgba::hex(0x1e1e20).a(see(0.46)), rim: Rgba(1.0, 1.0, 1.0, 0.16) },
+            false => Theme { text: Rgba::hex(0x1d1d1f), accent, on_accent, tint: Rgba::hex(0xf5f5f7).a(see(0.76)), thin: Rgba::hex(0xf5f5f7).a(see(0.52)), rim: Rgba(1.0, 1.0, 1.0, 0.55) },
+        }
+    }
+    pub fn soft(&self) -> Rgba {
+        self.text.a(0.62)
+    }
+    pub fn card(&self) -> Rgba {
+        self.text.a(0.065)
+    }
+}
+
+pub struct Ui<'a, 'b> {
+    pub p: &'a Painter<'b>,
+    pub s: &'a State,
+    pub t: Theme,
+    pub hits: Vec<(Rect, Act)>,
+    pub hover: Option<Act>,
+}
+
+/// Height of the menu bar.
+pub const BAR: f32 = 30.0;
+/// Height of a short message below it.
+const NOTE: f32 = 44.0;
+const COLUMN: f32 = 300.0;
+const OPTION: f32 = 32.0;
+const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const LINE: f32 = 28.0;
+const FIELD: f32 = 60.0;
+const CELL: f32 = 106.0;
+const PAD: f32 = 16.0;
+const ROW: f32 = 40.0;
+pub const COLUMNS: usize = 6;
+pub const SHOWN: usize = 18;
+pub const ROWS: usize = 9;
+
+mod sym {
+    pub const SEARCH: u32 = 0xE721;
+    pub const PLAY: u32 = 0xF5B0;
+    pub const PAUSE: u32 = 0xF8AE;
+    pub const NEXT: u32 = 0xF8AD;
+    pub const PREVIOUS: u32 = 0xF8AC;
+    pub const MUSIC: u32 = 0xEC4F;
+    pub const TIMER: u32 = 0xE916;
+    pub const WIFI: [u32; 4] = [0xE872, 0xE873, 0xE874, 0xE701];
+    pub const NO_NET: u32 = 0xF384;
+    pub const WIRED: u32 = 0xE839;
+    pub const VOLUME: [u32; 4] = [0xE992, 0xE993, 0xE994, 0xE995];
+    pub const MUTE: u32 = 0xE74F;
+    pub const BLUETOOTH: u32 = 0xE702;
+    pub const SCREEN: u32 = 0xE7F4;
+    pub const DARK: u32 = 0xE708;
+    pub const NIGHT: u32 = 0xF08C;
+    pub const TASKBAR: u32 = 0xE90E;
+    pub const SUN: u32 = 0xE706;
+    pub const GEAR: u32 = 0xE713;
+    pub const EXIT: u32 = 0xF3B1;
+    pub const LEFT: u32 = 0xE76B;
+    pub const RIGHT: u32 = 0xE76C;
+    pub const CLOSE: u32 = 0xE8BB;
+    pub const CALC: u32 = 0xE8EF;
+    pub const WEB: u32 = 0xE774;
+    pub const BOLT: u32 = 0xE945;
+    pub const APP: u32 = 0xECAA;
+}
+pub use sym::{BOLT, MUTE, TIMER, VOLUME, WEB};
+
+pub fn volume_symbol(v: f32, mute: bool) -> u32 {
+    if mute { MUTE } else { VOLUME[(v * 3.0).ceil().clamp(0.0, 3.0) as usize] }
+}
+
+impl Ui<'_, '_> {
+    fn hot(&self, a: &Act) -> bool {
+        self.hover.as_ref() == Some(a)
+    }
+    fn hit(&mut self, r: Rect, a: Act) -> bool {
+        let hot = self.hot(&a);
+        self.hits.push((r, a));
+        hot
+    }
+    fn round(&mut self, code: u32, r: Rect, size: f32, a: Act) {
+        if self.hit(r, a) {
+            self.p.fill(r, r.h / 2.0, self.t.text.a(0.10));
+        }
+        self.p.symbol(code, r, size, self.t.text);
+    }
+    /// Previous, play or pause, next; grey is what the program does not offer.
+    fn player_buttons(&mut self, x: f32, y: f32, playing: bool, can: [bool; 3]) {
+        let all = [(sym::PREVIOUS, 15.0, Act::Previous), (if playing { sym::PAUSE } else { sym::PLAY }, 18.0, Act::Toggle), (sym::NEXT, 15.0, Act::Next)];
+        for (i, (code, size, a)) in all.into_iter().enumerate() {
+            let r = rect(x + 42.0 * i as f32, y, 34.0, 34.0);
+            if can[i] {
+                self.round(code, r, size, a);
+            } else {
+                self.p.symbol(code, r, size, self.t.text.a(0.25));
+            }
+        }
+    }
+    fn chip(&mut self, label: &str, r: Rect, on: bool, a: Act) {
+        let hot = self.hit(r, a);
+        let (bg, fg) = if on { (self.t.accent, self.t.on_accent) } else { (self.t.text.a(if hot { 0.14 } else { 0.07 }), self.t.text) };
+        self.p.fill(r, 10.0, bg);
+        self.p.text(label, r, 13.0, 500, Center, fg);
+    }
+    /// A thick capsule that fills up, with its symbol inside.
+    fn slider(&mut self, code: u32, r: Rect, v: f32, icon: Option<Act>, a: Act) {
+        let hot = self.hit(r, a);
+        self.p.fill(r, r.h / 2.0, self.t.text.a(if hot { 0.20 } else { 0.15 }));
+        let full = rect(r.x, r.y, r.h + (r.w - r.h) * v, r.h);
+        self.p.fill(full, r.h / 2.0, Rgba::hex(0xffffff));
+        let left = rect(r.x, r.y, r.h, r.h);
+        self.p.symbol(code, left, 14.0, Rgba::hex(0x55555a));
+        if let Some(i) = icon {
+            self.hits.push((left, i));
+        }
+    }
+    /// The icon of a program on a tile of the same shape for all.
+    fn icon(&self, key: &str, r: Rect) {
+        let round = r.w * 0.23;
+        if key == crate::apps::FILES {
+            // A folder on blue.
+            let u = r.w / 44.0;
+            self.p.fill(r, round, Rgba::hex(0x2a8cf7));
+            self.p.fill(rect(r.x + 9.0 * u, r.y + 11.0 * u, 13.0 * u, 10.0 * u), 2.5 * u, Rgba::hex(0xcfe6ff));
+            self.p.fill(rect(r.x + 9.0 * u, r.y + 14.0 * u, 26.0 * u, 19.0 * u), 3.0 * u, Rgba::hex(0xcfe6ff));
+            self.p.fill(rect(r.x + 9.0 * u, r.y + 18.0 * u, 26.0 * u, 15.0 * u), 3.0 * u, Rgba::hex(0xffffff));
+            return;
+        }
+        if key == crate::apps::TERMINAL {
+            // A grey frame around a black screen, as on a Mac.
+            self.p.fill(r, round, Rgba::hex(0xc9cace));
+            let screen = r.inset(r.w * 0.05);
+            self.p.fill(screen, screen.w * 0.21, Rgba::hex(0x1b1b1d));
+            self.p.text(">_", rect(screen.x + r.w * 0.11, screen.y + r.w * 0.02, screen.w, r.w * 0.5), r.w * 0.31, 700, Left, Rgba::hex(0xffffff));
+            return;
+        }
+        match self.s.icons.get(key) {
+            Some(Some(i)) if i.shape == Shape::Full => self.p.image(i, r, round, 1.0),
+            Some(Some(i)) => {
+                self.p.fill(r, round, Rgba::hex(if i.shape == Shape::OnDark { 0x2b2b30 } else { 0xf6f6f9 }));
+                self.p.image(i, r.inset(r.w * 0.14), 0.0, 1.0);
+            }
+            Some(None) => {
+                self.p.fill(r, round, Rgba::hex(0xf6f6f9));
+                self.p.symbol(sym::APP, r, r.h * 0.55, Rgba::hex(0x77777c));
+            }
+            None => {
+                self.p.fill(r, round, self.t.card());
+                self.s.want(key);
+            }
+        }
+    }
+    fn battery(&self, r: Rect) {
+        let b = &self.s.battery;
+        let body = rect(r.x, r.mid().1 - 6.0, 24.0, 12.0);
+        self.p.stroke(body, 3.5, self.t.text.a(0.7), 1.2);
+        self.p.fill(rect(body.right() + 1.2, body.y + 3.5, 2.0, 5.0), 1.0, self.t.text.a(0.7));
+        let c = if b.plugged { GOOD } else if b.percent <= 10 { BAD } else if b.percent <= 20 { WARN } else { self.t.text };
+        self.p.fill(rect(body.x + 2.2, body.y + 2.2, (body.w - 4.4) * b.percent as f32 / 100.0, body.h - 4.4), 1.8, c);
+    }
+
+    // ───── the dock ─────
+
+    /// `w`, `h`: the canvas, which is larger than the glass so that icons can grow out of it.
+    pub fn dock(&mut self, w: f32, h: f32) {
+        let s = self.s;
+        let now = s.dock_row(true);
+        let left = (w - now.width) / 2.0;
+        let shelf = h - self.s.shelf();
+        for b in s.dock_breaks() {
+            let x = left + (now.at[b - 1].0 + now.at[b - 1].1 + now.at[b].0) / 2.0;
+            self.p.fill(rect(x - 0.5, shelf + 11.0, 1.0, self.s.shelf() - 22.0), 0.0, self.t.text.a(0.22));
+        }
+        let mut label = None;
+        for (i, (x, side)) in now.at.iter().enumerate() {
+            let group = if i > 0 { s.groups.get(i - 1) } else { None };
+            let top = h - dock::FOOT - side;
+            let r = rect(left + x, top + group.map_or(0.0, |g| g.hop.pos.min(0.0)), *side, *side);
+            let act = match group {
+                _ if i == 0 => Act::Start,
+                Some(g) => Act::App(g.key.clone()),
+                None if i == s.groups.len() + 1 => Act::Desktop,
+                None => Act::Go(TRASH),
+            };
+            if self.hit(rect(r.x - 4.0, top.min(shelf), side + 8.0, h - top.min(shelf)), act.clone()) && s.panel.is_none() {
+                label = Some((r, match group {
+                    _ if i == 0 => "Apps".to_string(),
+                    Some(g) => s.name(&g.key),
+                    None if i == s.groups.len() + 1 => "Show Desktop".into(),
+                    None => "Bin".into(),
+                }));
+            }
+            match group {
+                _ if i == 0 => self.launchpad(r),
+                Some(g) => {
+                    self.icon(&g.key, r);
+                    if !g.wins.is_empty() {
+                        let c = if g.calls { BAD } else { self.t.text.a(0.85) };
+                        self.p.fill(rect(r.mid().0 - 2.0, h - 7.0, 4.0, 4.0), 2.0, c);
+                    }
+                }
+                None if i == s.groups.len() + 1 => self.small_desktop(r),
+                None => match s.icons.get(TRASH) {
+                    Some(Some(pic)) => self.p.image(pic, r.inset(side * 0.05), 0.0, 1.0),
+                    _ => s.want(TRASH),
+                },
+            }
+        }
+        if let Some((r, name)) = label {
+            let tw = self.p.width(&name, 13.0, 500).min(200.0) + 1.0;
+            let b = rect((r.mid().0 - tw / 2.0 - 11.0).clamp(1.0, w - tw - 23.0), r.y - 35.0, tw + 22.0, 26.0);
+            self.p.fill(b, 8.0, Rgba(self.t.tint.0, self.t.tint.1, self.t.tint.2, 0.94));
+            self.p.stroke(b, 8.0, self.t.text.a(0.16), 1.0);
+            self.p.text(&name, rect(b.x + 11.0, b.y, tw, b.h), 13.0, 500, Center, self.t.text);
+        }
+    }
+    /// A wallpaper with a menu bar and a dock.
+    fn small_desktop(&self, r: Rect) {
+        let u = r.w / 44.0;
+        self.p.fill(r, r.w * 0.23, Rgba::hex(0xd9dce4));
+        let s = rect(r.x + 6.0 * u, r.y + 9.0 * u, 32.0 * u, 26.0 * u);
+        self.p.fill(s, 4.0 * u, Rgba::hex(0x2f7bf6));
+        self.p.fill(rect(s.x + 3.5 * u, s.y + 3.5 * u, s.w - 7.0 * u, 2.5 * u), 1.2 * u, Rgba(1.0, 1.0, 1.0, 0.9));
+        self.p.fill(rect(s.x + 8.0 * u, s.bottom() - 7.0 * u, s.w - 16.0 * u, 4.0 * u), 1.6 * u, Rgba(1.0, 1.0, 1.0, 0.9));
+    }
+    fn launchpad(&self, r: Rect) {
+        self.p.fill(r, r.w * 0.23, Rgba::hex(0xd9dce4));
+        let (dot, step) = (r.w * 0.19, r.w * 0.255);
+        for (i, c) in [0xff5f57, 0xff9f0a, 0xffd60a, 0x32d74b, 0x40c8e0, 0x0a84ff, 0xbf5af2, 0xff375f, 0x8e8e93].into_iter().enumerate() {
+            let (dx, dy) = ((i % 3) as f32 - 1.0, (i / 3) as f32 - 1.0);
+            self.p.fill(rect(r.mid().0 + dx * step - dot / 2.0, r.mid().1 + dy * step - dot / 2.0, dot, dot), dot * 0.3, Rgba::hex(c));
+        }
+    }
+
+    // ───── the menu bar ─────
+
+    fn lit(&mut self, r: Rect, a: Act, open: bool) {
+        if self.hit(r, a) || open {
+            self.p.fill(rect(r.x, 3.0, r.w, BAR - 6.0), 5.0, self.t.text.a(if open { 0.20 } else { 0.11 }));
+        }
+    }
+
+    pub fn bar(&mut self, w: f32) {
+        let s = self.s;
+        let ink = self.t.text;
+        // From the left: the mark, the program in front, its window.
+        let r = rect(8.0, 0.0, 34.0, BAR);
+        self.lit(r, Act::System, s.panel == Some(Panel::System));
+        for (dx, dy) in [(-6.5, -6.5), (0.5, -6.5), (-6.5, 0.5), (0.5, 0.5)] {
+            self.p.fill(rect(r.mid().0 + dx, r.mid().1 + dy, 6.0, 6.0), 1.6, ink);
+        }
+        let front = s.wins.iter().find(|x| x.hwnd == s.front);
+        let name = front.map_or("Desktop".into(), |f| s.name(&f.key));
+        let tw = self.p.width(&name, 13.5, 700).min(260.0) + 1.0;
+        let r = rect(46.0, 0.0, tw + 20.0, BAR);
+        if let Some(f) = front {
+            self.lit(r, Act::Front, matches!(&s.panel, Some(Panel::Menu(k)) if *k == f.key) && s.menu_from_bar);
+        }
+        self.p.text(&name, rect(r.x + 10.0, 0.0, tw, BAR), 13.5, 700, Left, ink);
+        let mut from = r.right();
+        for (i, m) in s.menus.iter().enumerate() {
+            let tw = self.p.width(&m.name, 13.5, 400) + 1.0;
+            let r = rect(from, 0.0, tw + 20.0, BAR);
+            // Not into what is on the right.
+            if r.right() > w * 0.6 {
+                break;
+            }
+            self.lit(r, Act::BarMenu(i), matches!(&s.panel, Some(Panel::Bar(k, _)) if *k == i));
+            self.p.text(&m.name, rect(r.x + 10.0, 0.0, tw, BAR), 13.5, 400, Left, ink);
+            from = r.right();
+        }
+
+        // From the right: clock, search, state.
+        let clock = format!("{}  {}", s.date, s.time);
+        let tw = self.p.width(&clock, 13.5, 500) + 1.0;
+        let mut x = w - 10.0 - tw - 18.0;
+        self.lit(rect(x, 0.0, tw + 18.0, BAR), Act::Home, s.panel == Some(Panel::Home));
+        self.p.text(&clock, rect(x + 9.0, 0.0, tw, BAR), 13.5, 500, Left, ink);
+
+        let full = if s.battery.present { format!("{}%", s.battery.percent) } else { String::new() };
+        let fw = if s.battery.present { self.p.width(&full, 12.5, 500) + 1.0 + 40.0 } else { 0.0 };
+        let group = 10.0 + fw + 28.0 + 28.0 + 26.0 + 6.0;
+        x -= group + 2.0;
+        self.lit(rect(x, 0.0, group, BAR), Act::Quick, s.panel == Some(Panel::Quick));
+        let mut at = x + 10.0;
+        if s.battery.present {
+            self.p.text(&full, rect(at, 0.0, fw - 40.0, BAR), 12.5, 500, Left, ink);
+            self.battery(rect(at + fw - 34.0, 0.0, 28.0, BAR));
+            at += fw + 2.0;
+        }
+        self.p.symbol(self.net_symbol(), rect(at, 0.0, 24.0, BAR), 14.5, ink);
+        self.p.symbol(volume_symbol(s.volume, s.mute), rect(at + 28.0, 0.0, 24.0, BAR), 14.5, ink);
+        // Two small switches.
+        let sw = at + 59.0;
+        for (y, knob) in [(8.5, 0.0), (16.0, 7.5)] {
+            self.p.stroke(rect(sw, y, 14.0, 6.0), 3.0, ink, 1.2);
+            self.p.fill(rect(sw + knob, y, 6.5, 6.0), 3.0, ink);
+        }
+        x -= 34.0;
+        self.lit(rect(x, 0.0, 32.0, BAR), Act::Spotlight, false);
+        self.p.symbol(sym::SEARCH, rect(x, 0.0, 32.0, BAR), 13.5, ink);
+
+        if s.cfg.show_load {
+            x -= 64.0;
+            self.lit(rect(x, 0.0, 60.0, BAR), Act::Memory, s.panel == Some(Panel::Memory));
+            for (i, (label, v)) in [("C", s.load.cpu), ("M", s.load.mem)].into_iter().enumerate() {
+                let c = (x + 15.0 + 28.0 * i as f32, BAR / 2.0);
+                self.p.arc(c, 9.0, 1.0, 2.0, ink.a(0.2));
+                self.p.arc(c, 9.0, v, 2.0, if v > 0.9 { WARN } else { ink });
+                self.p.text(label, rect(c.0 - 12.0, 0.0, 24.0, BAR), 9.0, 700, Center, ink);
+            }
+        }
+        if s.cfg.show_network {
+            x -= 64.0;
+            self.lit(rect(x, 0.0, 60.0, BAR), Act::Network, s.panel == Some(Panel::Network));
+            self.small_net(rect(x + 6.0, 7.0, 48.0, 16.0));
+        }
+        if let Some((left, part)) = s.timer_left() {
+            let text = query::clock(left);
+            let tw = self.p.width(&text, 13.0, 600) + 1.0;
+            x -= tw + 42.0;
+            self.lit(rect(x, 0.0, tw + 38.0, BAR), Act::Home, false);
+            self.p.arc((x + 17.0, BAR / 2.0), 7.0, 1.0, 2.2, ink.a(0.2));
+            self.p.arc((x + 17.0, BAR / 2.0), 7.0, part, 2.2, WARN);
+            self.p.text(&text, rect(x + 30.0, 0.0, tw, BAR), 13.0, 600, Left, ink);
+        }
+        if let Some(m) = s.media.as_ref().filter(|m| m.playing) {
+            let tw = self.p.width(&m.title, 13.0, 500).min(200.0) + 1.0;
+            x -= tw + 44.0;
+            self.lit(rect(x, 0.0, tw + 40.0, BAR), Act::Home, false);
+            self.cover(rect(x + 8.0, 6.0, 18.0, 18.0), 4.0);
+            self.p.text(&m.title, rect(x + 32.0, 0.0, tw, BAR), 13.0, 500, Left, ink);
+        }
+    }
+
+    /// A short message, or the volume, below the menu bar.
+    pub fn note(&mut self, w: f32) {
+        let Some(t) = &self.s.toast else { return };
+        self.p.symbol(t.symbol, rect(12.0, 0.0, 24.0, NOTE), 17.0, t.color.unwrap_or(self.t.text));
+        if let Some(v) = t.value {
+            let line = rect(46.0, NOTE / 2.0 - 3.0, w - 46.0 - 54.0, 6.0);
+            self.p.fill(line, 3.0, self.t.text.a(0.18));
+            self.p.fill(rect(line.x, line.y, line.w * v, 6.0), 3.0, Rgba::hex(0xffffff));
+            self.p.text(&t.text, rect(w - 50.0, 0.0, 34.0, NOTE), 14.0, 600, Right, self.t.text);
+        } else {
+            self.p.text(&t.text, rect(44.0, 0.0, w - 60.0, NOTE), 14.0, 600, Left, self.t.text);
+        }
+    }
+    fn cover(&self, r: Rect, radius: f32) {
+        match self.s.media.as_ref().and_then(|m| m.cover.as_ref()) {
+            Some(i) => self.p.image(i, r, radius, 1.0),
+            None => {
+                self.p.fill(r, radius, self.t.accent.a(0.25));
+                self.p.symbol(sym::MUSIC, r, r.h * 0.45, self.t.accent);
+            }
+        }
+    }
+
+    fn net_symbol(&self) -> u32 {
+        let n = &self.s.net;
+        match () {
+            _ if n.name.is_empty() => sym::NO_NET,
+            _ if n.wired => sym::WIRED,
+            _ => sym::WIFI[(n.bars.clamp(1, 4) - 1) as usize],
+        }
+    }
+
+    // ───── panels ─────
+
+    fn card(&self, r: Rect) {
+        self.p.fill(r, 16.0, self.t.card());
+    }
+
+    pub fn home(&mut self) {
+        let s = self.s;
+        // Music
+        let m = rect(PAD, PAD, 336.0, 124.0);
+        self.card(m);
+        if let Some(media) = &s.media {
+            self.cover(rect(m.x + 12.0, m.y + 12.0, 76.0, 76.0), 12.0);
+            let (x, w) = (m.x + 100.0, m.w - 112.0);
+            self.p.text(&media.title, rect(x, m.y + 12.0, w, 20.0), 14.5, 600, Left, self.t.text);
+            self.p.text(&media.artist, rect(x, m.y + 32.0, w, 18.0), 12.5, 400, Left, self.t.soft());
+            let y = m.y + 54.0;
+            self.player_buttons(x - 6.0, y, media.playing, media.can);
+            if !media.length.is_zero() {
+                let at = media.position();
+                let line = rect(m.x + 54.0, m.y + 104.0, m.w - 108.0, 5.0);
+                self.hits.push((rect(line.x, line.y - 8.0, line.w, 21.0), Act::Seek));
+                let v = s.dragged(&Act::Seek).unwrap_or(at.as_secs_f32() / media.length.as_secs_f32());
+                self.p.fill(line, 2.5, self.t.text.a(0.14));
+                self.p.fill(rect(line.x, line.y, (line.w * v).max(5.0), 5.0), 2.5, self.t.accent);
+                let y = line.y - 6.0;
+                self.p.text(&query::clock((v * media.length.as_secs_f32()) as u64), rect(m.x + 4.0, y, 44.0, 17.0), 11.0, 400, Right, self.t.soft());
+                self.p.text(&query::clock(media.length.as_secs()), rect(line.right() + 6.0, y, 44.0, 17.0), 11.0, 400, Left, self.t.soft());
+            }
+        } else {
+            self.p.symbol(sym::MUSIC, rect(m.x, m.y + 24.0, m.w, 36.0), 24.0, self.t.soft());
+            let why = s.no_media.as_deref();
+            self.p.text(why.unwrap_or("Nothing is playing"), rect(m.x + 12.0, m.y + 64.0, m.w - 24.0, 22.0), 13.0, 500, Center, self.t.soft());
+            if why.is_some() {
+                self.p.text("Start it in the program itself.", rect(m.x, m.y + 85.0, m.w, 20.0), 12.0, 400, Center, self.t.text.a(0.45));
+            }
+        }
+        // Timer
+        let c = rect(PAD, m.bottom() + 8.0, m.w, 88.0);
+        self.card(c);
+        let top = rect(c.x + 14.0, c.y + 8.0, c.w - 28.0, 26.0);
+        self.p.text("Timer", top, 13.0, 600, Left, self.t.text);
+        if let Some((left, part)) = s.timer_left() {
+            self.p.text(&query::clock(left), rect(c.x + 14.0, c.y + 34.0, 150.0, 40.0), 26.0, 600, Left, self.t.text);
+            let line = rect(c.x + 14.0, c.bottom() - 10.0, c.w - 28.0, 4.0);
+            self.p.fill(line, 2.0, self.t.text.a(0.14));
+            self.p.fill(rect(line.x, line.y, line.w * part, 4.0), 2.0, self.t.accent);
+            self.chip("+5 min", rect(c.right() - 158.0, c.y + 38.0, 70.0, 32.0), false, Act::Timer(0));
+            self.chip("Stop", rect(c.right() - 82.0, c.y + 38.0, 68.0, 32.0), false, Act::TimerStop);
+        } else {
+            self.p.text("minutes", top, 12.0, 400, Right, self.t.soft());
+            for (i, min) in [5u64, 10, 25, 45, 60].into_iter().enumerate() {
+                self.chip(&min.to_string(), rect(c.x + 14.0 + i as f32 * 62.5, c.y + 40.0, 58.0, 34.0), false, Act::Timer(min * 60));
+            }
+        }
+        // Battery
+        let b = rect(PAD, c.bottom() + 8.0, m.w, 84.0);
+        self.card(b);
+        self.battery_card(b);
+        self.month(rect(m.right() + 16.0, PAD, 252.0, 312.0));
+    }
+
+    fn battery_card(&mut self, r: Rect) {
+        let b = self.s.battery;
+        let (cx, cy) = (r.x + 42.0, r.mid().1);
+        let c = if b.plugged { GOOD } else if b.percent <= 20 { WARN } else { self.t.accent };
+        self.p.arc((cx, cy), 27.0, 1.0, 5.0, self.t.text.a(0.12));
+        self.p.arc((cx, cy), 27.0, b.percent as f32 / 100.0, 5.0, c);
+        self.p.text(&b.percent.to_string(), rect(cx - 27.0, cy - 14.0, 54.0, 28.0), 17.0, 600, Center, self.t.text);
+        let (x, w) = (r.x + 84.0, r.w - 96.0);
+        if !b.present {
+            self.p.text("No battery", rect(x, r.y, w, r.h), 14.0, 600, Left, self.t.text);
+            return;
+        }
+        let (head, more) = battery_words(&b, self.s.design);
+        self.p.text(&head, rect(x, cy - 22.0, w, 22.0), 14.0, 600, Left, self.t.text);
+        self.p.text(&more, rect(x, cy, w, 20.0), 12.5, 400, Left, self.t.soft());
+    }
+
+    fn month(&mut self, r: Rect) {
+        let (y, m) = self.s.month;
+        self.p.text(&format!("{} {y}", MONTHS[(m - 1) as usize]), rect(r.x + 8.0, r.y, 170.0, 34.0), 15.0, 600, Left, self.t.text);
+        self.round(sym::LEFT, rect(r.right() - 66.0, r.y + 1.0, 32.0, 32.0), 12.0, Act::Month(-1));
+        self.round(sym::RIGHT, rect(r.right() - 32.0, r.y + 1.0, 32.0, 32.0), 12.0, Act::Month(1));
+        let cell = r.w / 7.0;
+        for (i, d) in ["M", "T", "W", "T", "F", "S", "S"].iter().enumerate() {
+            self.p.text(d, rect(r.x + cell * i as f32, r.y + 42.0, cell, 24.0), 11.5, 600, Center, self.t.soft());
+        }
+        let first = query::weekday(y, m, 1);
+        for d in 1..=query::days_in_month(y, m) {
+            let at = first + d - 1;
+            let c = rect(r.x + cell * (at % 7) as f32, r.y + 72.0 + 40.0 * (at / 7) as f32, cell, 36.0);
+            let today = self.s.today == (y, m, d);
+            if today {
+                let (cx, cy) = c.mid();
+                self.p.fill(rect(cx - 16.0, cy - 16.0, 32.0, 32.0), 16.0, self.t.accent);
+            }
+            let ink = if today { self.t.on_accent } else if at % 7 > 4 { self.t.soft() } else { self.t.text };
+            self.p.text(&d.to_string(), c, 13.0, if today { 700 } else { 400 }, Center, ink);
+        }
+    }
+
+    fn tile(&mut self, code: u32, name: &str, note: &str, r: Rect, on: bool, a: Act) {
+        let hot = self.hit(r, a);
+        self.p.fill(r, 16.0, self.t.text.a(if hot { 0.13 } else { 0.075 }));
+        let c = rect(r.x + 10.0, r.mid().1 - 16.0, 32.0, 32.0);
+        self.p.fill(c, 16.0, if on { self.t.accent } else { self.t.text.a(0.14) });
+        self.p.symbol(code, c, 15.0, if on { self.t.on_accent } else { self.t.text });
+        let (x, w) = (r.x + 51.0, r.w - 58.0);
+        self.p.text(name, rect(x, r.y + 9.0, w, 20.0), 13.0, 600, Left, self.t.text);
+        self.p.text(note, rect(x, r.y + 27.0, w, 18.0), 11.5, 400, Left, self.t.soft());
+    }
+
+    pub fn quick(&mut self, w: f32) {
+        let s = self.s;
+        let half = (w - 2.0 * PAD - 8.0) / 2.0;
+        let at = |i: usize| rect(PAD + (half + 8.0) * (i % 2) as f32, PAD + 62.0 * (i / 2) as f32, half, 54.0);
+        let on_off = |v: Option<bool>| match v {
+            None => "Not available",
+            Some(true) => "On",
+            Some(false) => "Off",
+        };
+        let wifi = if s.net.wifi == Some(true) && !s.net.wired && !s.net.name.is_empty() { s.net.name.as_str() } else { on_off(s.net.wifi) };
+        self.tile(sym::WIFI[3], "Wi-Fi", wifi, at(0), s.net.wifi == Some(true), Act::Wifi);
+        self.tile(sym::BLUETOOTH, "Bluetooth", on_off(s.net.bluetooth), at(1), s.net.bluetooth == Some(true), Act::Bluetooth);
+        let (now, _, hi) = s.refresh.unwrap_or((0, 0, 0));
+        self.tile(sym::SCREEN, &format!("{now} Hz"), if s.cfg.auto_refresh_rate { "Follows the charger" } else { "Refresh rate" }, at(2), now == hi && hi > 60, Act::Refresh);
+        self.tile(sym::DARK, "Dark mode", on_off(Some(s.dark)), at(3), s.dark, Act::Dark);
+        self.tile(sym::NIGHT, "Night light", "Open settings", at(4), false, Act::NightLight);
+        self.tile(sym::TASKBAR, "Windows taskbar", if s.replaced && !s.peek { "Hidden" } else { "Shown" }, at(5), s.replaced && s.peek, Act::Taskbar);
+        let mut y = PAD + 62.0 * 3.0 + 6.0;
+        if let Some(b) = s.brightness {
+            self.slider(sym::SUN, rect(PAD, y + 5.0, w - 2.0 * PAD, 30.0), b as f32 / 100.0, None, Act::Brightness);
+        } else {
+            self.p.text("This screen has no brightness control", rect(PAD, y, w - 2.0 * PAD, ROW), 12.5, 400, Center, self.t.soft());
+        }
+        y += ROW;
+        self.slider(volume_symbol(s.volume, s.mute), rect(PAD, y + 5.0, w - 2.0 * PAD, 30.0), s.volume, Some(Act::Mute), Act::Volume);
+        y += ROW + 8.0;
+        let third = (w - 2.0 * PAD - 16.0) / 3.0;
+        for (i, name) in ["Efficiency", "Balanced", "Performance"].into_iter().enumerate() {
+            self.chip(name, rect(PAD + (third + 8.0) * i as f32, y, third, 36.0), s.mode == Some(i), Act::Power(i));
+        }
+        y += 48.0;
+        self.battery(rect(PAD + 4.0, y, 28.0, 32.0));
+        let (head, more) = battery_words(&s.battery, None);
+        let line = if s.battery.present { format!("{}%  ·  {head}{}{more}", s.battery.percent, if more.is_empty() { "" } else { "  ·  " }) } else { "No battery".into() };
+        self.p.text(&line, rect(PAD + 40.0, y, w - 2.0 * PAD - 120.0, 32.0), 12.5, 500, Left, self.t.soft());
+        self.round(sym::GEAR, rect(w - PAD - 68.0, y, 32.0, 32.0), 15.0, Act::Settings);
+        self.round(sym::EXIT, rect(w - PAD - 32.0, y, 32.0, 32.0), 15.0, Act::Quit);
+    }
+
+    pub fn start(&mut self, w: f32) {
+        let s = self.s;
+        self.p.symbol(sym::SEARCH, rect(14.0, 0.0, 36.0, FIELD), 20.0, self.t.soft());
+        let text = rect(58.0, 0.0, w - 58.0 - 24.0, FIELD);
+        let len = s.query_width.min(text.w);
+        if s.query.is_empty() {
+            self.p.text("Search apps, settings, 12*7, timer 10", rect(text.x + 5.0, 0.0, text.w - 5.0, FIELD), QUERY, 400, Left, self.t.text.a(0.38));
+        } else {
+            // A long text shows its end, where the typing happens.
+            let fits = s.query_width <= text.w;
+            self.p.text(&s.query, if fits { rect(text.x, 0.0, text.w + 8.0, FIELD) } else { text }, QUERY, 400, if fits { Left } else { Right }, self.t.text);
+        }
+        self.p.fill(rect(text.x + len + 1.0, 17.0, 2.0, FIELD - 34.0), 1.0, self.t.accent);
+        self.p.fill(rect(0.0, FIELD - 1.0, w, 1.0), 0.0, self.t.text.a(0.10));
+        if s.query.trim().is_empty() {
+            let cell = (w - 2.0 * PAD) / COLUMNS as f32;
+            for (i, f) in s.found.iter().enumerate().take(SHOWN) {
+                let Found::App(a) = f else { continue };
+                let Some(e) = s.entries.get(*a) else { continue };
+                let c = rect(PAD + cell * (i % COLUMNS) as f32, FIELD + 6.0 + CELL * (i / COLUMNS) as f32, cell, CELL - 4.0);
+                let hot = self.hit(c, Act::Pick(i));
+                if hot || i == s.chosen {
+                    self.p.fill(c.inset(3.0), 14.0, self.t.text.a(if hot { 0.11 } else { 0.07 }));
+                }
+                self.icon(&e.id, rect(c.mid().0 - 24.0, c.y + 12.0, 48.0, 48.0));
+                self.p.text(&e.name, rect(c.x + 6.0, c.y + 67.0, c.w - 12.0, 24.0), 12.0, 400, Center, self.t.text);
+            }
+        }
+        for (i, f) in s.found.iter().enumerate().take(if s.query.trim().is_empty() { 0 } else { ROWS }) {
+            let r = rect(PAD - 8.0, FIELD + 6.0 + ROW * i as f32, w - 2.0 * PAD + 16.0, ROW);
+            let hot = self.hit(r, Act::Pick(i));
+            let on = i == s.chosen;
+            if hot || on {
+                self.p.fill(r.inset(1.0), 9.0, if on { self.t.accent } else { self.t.text.a(0.07) });
+            }
+            let (ink, soft) = if on { (self.t.on_accent, self.t.on_accent.a(0.8)) } else { (self.t.text, self.t.soft()) };
+            let ic = rect(r.x + 9.0, r.y + 7.0, 26.0, 26.0);
+            let line = |code: Option<u32>, text: &str, note: &str| {
+                if let Some(c) = code {
+                    self.p.symbol(c, ic, 18.0, if on { ink } else { self.t.accent });
+                }
+                self.p.text(text, rect(r.x + 48.0, r.y, r.w - 190.0, r.h), 14.0, 500, Left, ink);
+                self.p.text(note, rect(r.right() - 142.0, r.y, 130.0, r.h), 12.0, 400, Right, soft);
+            };
+            match f {
+                Found::App(a) => {
+                    let Some(e) = s.entries.get(*a) else { continue };
+                    line(None, &e.name, if i == s.chosen { "Enter" } else { "" });
+                    self.icon(&e.id, ic);
+                }
+                Found::Sum(v) => line(Some(sym::CALC), &format!("= {v}"), "Enter copies it"),
+                Found::Timer(t) => line(Some(sym::TIMER), &format!("Start a timer of {}", query::clock(*t)), ""),
+                Found::Page(name, _) => line(Some(sym::GEAR), name, "Windows settings"),
+                Found::Web => line(Some(sym::WEB), &format!("Search the web for “{}”", s.query.trim()), ""),
+            }
+        }
+    }
+
+    /// One line of a menu, lit up in the accent colour like on a Mac.
+    fn line(&mut self, y: f32, w: f32, name: &str, a: Act) {
+        let r = rect(6.0, y, w - 12.0, LINE);
+        let hot = self.hit(r, a);
+        if hot {
+            self.p.fill(r, 6.0, self.t.accent);
+        }
+        self.p.text(name, rect(r.x + 12.0, y, r.w - 20.0, LINE), 13.5, 400, Left, if hot { self.t.on_accent } else { self.t.text });
+    }
+    fn rule(&self, y: f32, w: f32) {
+        self.p.fill(rect(18.0, y + 4.0, w - 36.0, 1.0), 0.0, self.t.text.a(0.12));
+    }
+
+    pub fn bar_menu(&mut self, w: f32) {
+        let s = self.s;
+        let sure = s.bar_lines().iter().any(|l| l.as_ref().is_some_and(|l| l.checked));
+        let left = if sure { 28.0 } else { 18.0 };
+        let mut y = 6.0;
+        for (i, l) in s.bar_lines().iter().enumerate() {
+            let Some(l) = l else {
+                self.rule(y, w);
+                y += 9.0;
+                continue;
+            };
+            let r = rect(6.0, y, w - 12.0, LINE);
+            let can = l.run.is_some() || !l.sub.is_empty();
+            let hot = can && self.hit(r, Act::BarLine(i));
+            if hot {
+                self.p.fill(r, 6.0, self.t.accent);
+            }
+            let ink = if hot { self.t.on_accent } else { self.t.text.a(if can { 1.0 } else { 0.35 }) };
+            if l.checked {
+                self.p.symbol(0xE73E, rect(8.0, y, 18.0, LINE), 10.0, ink);
+            }
+            self.p.text(&l.name, rect(left, y, w - left - 18.0, LINE), 13.5, 400, Left, ink);
+            if l.sub.is_empty() {
+                self.p.text(&l.keys, rect(left, y, w - left - 18.0, LINE), 12.5, 400, Right, if hot { ink } else { self.t.text.a(0.45) });
+            } else {
+                self.p.symbol(sym::RIGHT, rect(w - 30.0, y, 16.0, LINE), 9.0, ink);
+            }
+            y += LINE;
+        }
+    }
+
+    pub fn system(&mut self, w: f32) {
+        let mut y = 6.0;
+        for item in SYSTEM {
+            let Some((name, a)) = item else {
+                self.rule(y, w);
+                y += 9.0;
+                continue;
+            };
+            let sure = self.s.armed.as_ref() == Some(a);
+            if sure {
+                self.p.fill(rect(6.0, y, w - 12.0, LINE), 6.0, BAD);
+            }
+            let again = match a {
+                Act::Restart => "Click again to restart",
+                Act::ShutDown => "Click again to shut down",
+                _ => "Click again to quit Glide",
+            };
+            if sure {
+                self.hits.push((rect(6.0, y, w - 12.0, LINE), a.clone()));
+                self.p.text(again, rect(18.0, y, w - 32.0, LINE), 13.5, 600, Left, Rgba::hex(0xffffff));
+            } else {
+                self.line(y, w, name, a.clone());
+            }
+            y += LINE;
+        }
+    }
+
+    // ───── memory ─────
+
+    pub fn memory(&mut self) {
+        let s = self.s;
+        let m = &s.memory;
+        let gb = |b: u64| b as f32 / (1u64 << 30) as f32;
+        let high = 62.0 + LINE * crate::memory::SHOWN as f32 + 10.0;
+        let g = self.group(PAD, 12.0, high, "Memory");
+        let part = m.used as f32 / m.total.max(1) as f32;
+        self.p.text(&format!("{:.1} of {:.0} GB in use", gb(m.used), gb(m.total)), rect(g.x + 14.0, g.y + 8.0, 200.0, 22.0), 14.0, 600, Left, self.t.text);
+        self.p.text(if part < 0.8 { "Plenty free" } else { "Nearly full" }, rect(g.right() - 114.0, g.y + 8.0, 100.0, 22.0), 12.5, 500, Right, if part < 0.8 { GOOD } else { WARN });
+        let r = rect(g.x + 14.0, g.y + 36.0, g.w - 28.0, 8.0);
+        self.p.fill(r, 4.0, self.t.text.a(0.14));
+        self.p.fill(rect(r.x, r.y, r.w * part, r.h), 4.0, if part < 0.8 { self.t.accent } else { WARN });
+        let mut y = g.y + 58.0;
+        for u in &m.users {
+            let row = rect(g.x + 14.0, y, g.w - 28.0, LINE);
+            // Only what has windows can be asked to end, and may ask back.
+            let key = s.owners.iter().find(|o| o.0 == u.exe).map(|o| o.1.clone());
+            let act = if u.exe == crate::memory::LINUX { Some(("Stop", Act::StopLinux)) } else { key.map(|k| ("Quit", Act::CloseAll(k))) };
+            let mut right = row.right();
+            if let Some((word, a)) = act {
+                let sure = s.armed.as_ref() == Some(&a);
+                let b = rect(right - 46.0, y + 3.0, 46.0, LINE - 6.0);
+                let hot = self.hit(b, a);
+                self.p.fill(b, 7.0, if sure { BAD } else { self.t.text.a(if hot { 0.18 } else { 0.09 }) });
+                self.p.text(if sure { "Sure?" } else { word }, b, 12.0, 500, Center, if sure { Rgba::hex(0xffffff) } else { self.t.text });
+                right = b.x - 10.0;
+            } else {
+                right -= 56.0;
+            }
+            let size = if u.bytes >= 1 << 30 { format!("{:.1} GB", gb(u.bytes)) } else { format!("{} MB", u.bytes >> 20) };
+            self.p.text(&size, rect(right - 70.0, y, 70.0, LINE), 12.5, 500, Right, self.t.soft());
+            self.p.text(&u.name, rect(row.x, y, right - 74.0 - row.x, LINE), 13.0, 400, Left, self.t.text);
+            y += LINE;
+        }
+        let g = self.group(2.0 * PAD + COLUMN, 12.0, high, "Starts with Windows");
+        let mut y = g.y + 6.0;
+        for (i, x) in m.starters.iter().enumerate().take(((high - 40.0) / OPTION) as usize) {
+            self.toggle(y, g, &x.name, x.on, Act::Starter(i));
+            y += OPTION;
+        }
+        self.p.text("Off: it waits until you open it.", rect(g.x + 14.0, g.bottom() - 28.0, g.w - 28.0, 20.0), 12.0, 400, Left, self.t.text.a(0.5));
+        // Below: what can be had without ending anything, and what nobody misses.
+        let (top, high) = (g.bottom() + 10.0, 8.0 + LINE * IDLE as f32);
+        let g = self.group(PAD, top, high, "Idle programs");
+        self.toggle(g.y + 4.0, g, "Let them sleep", s.cfg.nap, Act::Set(Opt::Nap));
+        let (n, less) = crate::nap::state();
+        let size = if less >= 1 << 30 { format!("{:.1} GB", gb(less)) } else { format!("{} MB", less >> 20) };
+        let first = match (s.cfg.nap, n) {
+            (false, _) => "They keep all their memory.".to_string(),
+            (_, 0) => "None asleep at the moment.".to_string(),
+            _ => format!("{n} asleep, using {size} less."),
+        };
+        let r = rect(g.x + 14.0, g.y + 4.0 + OPTION, g.w - 28.0, 20.0);
+        self.p.text(&first, r, 13.0, 500, Left, if n > 0 && s.cfg.nap { GOOD } else { self.t.soft() });
+        for (i, l) in ["After 5 minutes without work.", "They wake when you use them."].into_iter().enumerate() {
+            self.p.text(l, rect(r.x, r.y + 23.0 + 17.0 * i as f32, r.w, 18.0), 12.0, 400, Left, self.t.text.a(0.5));
+        }
+        let g = self.group(2.0 * PAD + COLUMN, top, high, "Windows not used for a while");
+        let mut y = g.y + 4.0;
+        for (h, title, minutes) in &s.idle {
+            let a = Act::CloseIdle(*h);
+            let sure = s.armed.as_ref() == Some(&a);
+            let b = rect(g.right() - 14.0 - 46.0, y + 3.0, 46.0, LINE - 6.0);
+            let hot = self.hit(b, a);
+            self.p.fill(b, 7.0, if sure { BAD } else { self.t.text.a(if hot { 0.18 } else { 0.09 }) });
+            self.p.text(if sure { "Sure?" } else { "Close" }, b, 12.0, 500, Center, if sure { Rgba::hex(0xffffff) } else { self.t.text });
+            let ago = if *minutes < 120 { format!("{minutes} min") } else { format!("{} h", minutes / 60) };
+            self.p.text(&ago, rect(b.x - 68.0, y, 60.0, LINE), 12.5, 500, Right, self.t.soft());
+            self.p.text(title, rect(g.x + 14.0, y, b.x - 72.0 - g.x - 14.0, LINE), 13.0, 400, Left, self.t.text);
+            y += LINE;
+        }
+        if s.idle.is_empty() {
+            self.p.text("None for half an hour.", rect(g.x + 14.0, y, g.w - 28.0, LINE), 13.0, 400, Left, self.t.soft());
+        }
+    }
+
+    // ───── settings ─────
+
+    fn toggle(&mut self, y: f32, c: Rect, name: &str, on: bool, a: Act) {
+        let r = rect(c.x, y, c.w, OPTION);
+        let hot = self.hit(r, a);
+        self.p.text(name, rect(r.x + 14.0, y, r.w - 70.0, OPTION), 13.0, 400, Left, self.t.text);
+        let s = rect(r.right() - 50.0, y + OPTION / 2.0 - 10.0, 36.0, 20.0);
+        self.p.fill(s, 10.0, if on { self.t.accent } else { self.t.text.a(if hot { 0.26 } else { 0.18 }) });
+        self.p.fill(rect(if on { s.right() - 18.0 } else { s.x + 2.0 }, s.y + 2.0, 16.0, 16.0), 8.0, Rgba::hex(0xffffff));
+    }
+    /// A titled group; gives back where its first line starts.
+    fn group(&mut self, x: f32, y: f32, h: f32, name: &str) -> Rect {
+        self.p.text(name, rect(x + 4.0, y, COLUMN, 22.0), 12.0, 600, Left, self.t.soft());
+        let r = rect(x, y + 24.0, COLUMN, h);
+        self.p.fill(r, 12.0, self.t.card());
+        r
+    }
+
+    pub fn settings(&mut self) {
+        let s = self.s;
+        let c = &s.cfg;
+        let set = Act::Set;
+        let top = 12.0;
+        // Left: what is on the screen all the time.
+        let g = self.group(PAD, top, OPTION * 7.0 + 8.0, "Dock, menu bar, windows");
+        let y = g.y + 4.0;
+        self.p.text("Size", rect(g.x + 14.0, y, 80.0, OPTION), 13.0, 400, Left, self.t.text);
+        for (i, name) in ["Small", "Medium", "Large"].into_iter().enumerate() {
+            let r = rect(g.right() - 12.0 - 66.0 * (3 - i) as f32 + 4.0, y + 4.0, 62.0, OPTION - 8.0);
+            self.chip(name, r, c.dock_size == SIZES[i], set(Opt::Size(i as u8)));
+        }
+        self.toggle(y + OPTION, g, "Magnify under the pointer", c.magnify, set(Opt::Magnify));
+        self.toggle(y + OPTION * 2.0, g, "Hide the dock automatically", c.autohide, set(Opt::AutoHide));
+        self.toggle(y + OPTION * 3.0, g, "Processor and memory in the menu bar", c.show_load, set(Opt::Load));
+        self.toggle(y + OPTION * 4.0, g, "Maximised apps fill the screen", c.fullscreen, set(Opt::FullScreen));
+        self.toggle(y + OPTION * 5.0, g, "Round top corners of the screen", c.corners, set(Opt::Corners));
+        self.toggle(y + OPTION * 6.0, g, "Coloured window buttons on the left", c.lights, set(Opt::Lights));
+        let g = self.group(PAD, g.bottom() + 10.0, OPTION * 6.0 + 8.0, "Desktop widgets");
+        let y = g.y + 4.0;
+        let all = [("Clock", c.widget_clock, Opt::Clock), ("Calendar", c.widget_calendar, Opt::Calendar), ("Battery, processor, memory, disk", c.widget_system, Opt::System), ("Music, while there is some", c.widget_music, Opt::Music), ("AI tokens", c.widget_ai, Opt::Ai), ("On the left side", c.widgets_left, Opt::Side)];
+        for (i, (name, on, o)) in all.into_iter().enumerate() {
+            self.toggle(y + OPTION * i as f32, g, name, on, set(o));
+        }
+        // Right: colours, terminal, the rest.
+        let x = 2.0 * PAD + COLUMN;
+        let g = self.group(x, top, OPTION * 2.0 + 8.0, "Look");
+        for (i, a) in ACCENTS.into_iter().enumerate() {
+            let r = rect(g.x + 14.0 + 34.0 * i as f32, g.y + 11.0, 20.0, 20.0);
+            let hot = self.hit(r.inset(-6.0), set(Opt::Accent(i)));
+            self.p.fill(r, 10.0, Rgba::hex(a));
+            if c.accent == i {
+                self.p.stroke(r.inset(-3.0), 13.0, self.t.text.a(0.85), 1.6);
+            } else if hot {
+                self.p.stroke(r.inset(-3.0), 13.0, self.t.text.a(0.35), 1.2);
+            }
+        }
+        self.toggle(g.y + 4.0 + OPTION, g, "Dark mode", s.dark, Act::Dark);
+        let g = self.group(x, g.bottom() + 10.0, 126.0 + OPTION, "Terminal");
+        for (i, p) in crate::term::PROFILES.iter().enumerate() {
+            let (w, h) = ((g.w - 28.0 - 16.0) / 3.0, 36.0);
+            let r = rect(g.x + 14.0 + (w + 8.0) * (i % 3) as f32, g.y + 10.0 + (h + 6.0) * (i / 3) as f32, w, h);
+            let hot = self.hit(r, set(Opt::Profile(i)));
+            self.p.fill(r, 7.0, Rgba::hex(p.bg));
+            let on = c.terminal_theme.eq_ignore_ascii_case(p.name);
+            self.p.stroke(r, 7.0, if on { self.t.accent } else { self.t.text.a(if hot { 0.4 } else { 0.15 }) }, if on { 2.0 } else { 1.0 });
+            self.p.text(p.name, r, 11.5, 600, Center, Rgba::hex(p.fg));
+        }
+        let y = g.y + 92.0;
+        self.p.text("Size of the letters", rect(g.x + 14.0, y, 150.0, 28.0), 13.0, 400, Left, self.t.text);
+        self.p.text(&format!("{:.0}", c.terminal_font), rect(g.right() - 78.0, y, 30.0, 28.0), 13.0, 600, Center, self.t.text);
+        self.round(0xE738, rect(g.right() - 106.0, y, 28.0, 28.0), 10.0, set(Opt::Font(-1)));
+        self.round(0xE710, rect(g.right() - 48.0, y, 28.0, 28.0), 10.0, set(Opt::Font(1)));
+        self.toggle(y + 30.0, g, "Keep one ready, to open at once", c.terminal_ready, set(Opt::Ready));
+        let g = self.group(x, g.bottom() + 10.0, OPTION * 4.0 + 8.0, "General");
+        let y = g.y + 4.0;
+        self.toggle(y, g, "Start with Windows", s.login, set(Opt::Login));
+        self.toggle(y + OPTION, g, "Use the Windows key and volume keys", c.take_keys, set(Opt::Keys));
+        self.toggle(y + OPTION * 2.0, g, "Trackpad gestures", c.gestures, set(Opt::Gestures));
+        let r = rect(g.x + 14.0, y + OPTION * 3.0 + 3.0, g.w - 28.0, OPTION - 6.0);
+        self.chip("Open the settings file…", r, false, Act::File);
+    }
+
+    // ───── widgets ─────
+
+    pub fn clock(&mut self) {
+        let all = crate::widgets::SMALL;
+        self.hits.push((rect(0.0, 0.0, all, all), Act::Home));
+        let (cx, cy, r) = (all / 2.0, all / 2.0, all / 2.0 - 12.0);
+        let ink = self.t.text;
+        self.p.fill(rect(cx - r, cy - r, 2.0 * r, 2.0 * r), r, ink.a(0.08));
+        let at = |part: f32, d: f32| {
+            let (s, c) = (part * std::f32::consts::TAU).sin_cos();
+            (cx + s * d, cy - c * d)
+        };
+        for i in 0..60 {
+            let (part, hour) = (i as f32 / 60.0, i % 5 == 0);
+            self.p.line(at(part, r - 3.0), at(part, r - if hour { 6.5 } else { 4.5 }), if hour { 1.6 } else { 0.9 }, ink.a(if hour { 0.75 } else { 0.3 }));
+        }
+        for i in 1..=12 {
+            let (x, y) = at(i as f32 / 12.0, r - 16.0);
+            self.p.text(&i.to_string(), rect(x - 12.0, y - 10.0, 24.0, 20.0), 12.5, 600, Center, ink);
+        }
+        let (h, m) = self.s.clock;
+        let m = m as f32 / 60.0;
+        for (part, long) in [((h % 12) as f32 / 12.0 + m / 12.0, r * 0.46), (m, r * 0.72)] {
+            self.p.line((cx, cy), at(part, 12.0), 2.0, ink);
+            self.p.line(at(part, 12.0), at(part, long), 5.0, ink);
+        }
+        self.p.fill(rect(cx - 3.5, cy - 3.5, 7.0, 7.0), 3.5, self.t.accent);
+    }
+
+    pub fn small_month(&mut self) {
+        let all = crate::widgets::SMALL;
+        self.hits.push((rect(0.0, 0.0, all, all), Act::Home));
+        let (y, m, today) = self.s.today;
+        self.p.text(&MONTHS[(m - 1) as usize].to_uppercase(), rect(14.0, 9.0, all - 28.0, 18.0), 11.0, 700, Left, self.t.accent);
+        let cell = (all - 20.0) / 7.0;
+        for (i, d) in ["M", "T", "W", "T", "F", "S", "S"].iter().enumerate() {
+            self.p.text(d, rect(10.0 + cell * i as f32, 28.0, cell, 16.0), 9.5, 600, Center, self.t.soft());
+        }
+        let first = query::weekday(y, m, 1);
+        for d in 1..=query::days_in_month(y, m) {
+            let at = first + d - 1;
+            let c = rect(10.0 + cell * (at % 7) as f32, 45.0 + 18.6 * (at / 7) as f32, cell, 18.0);
+            if d == today {
+                let (cx, cy) = c.mid();
+                self.p.fill(rect(cx - 9.0, cy - 9.0, 18.0, 18.0), 9.0, self.t.accent);
+            }
+            let ink = if d == today { self.t.on_accent } else if at % 7 > 4 { self.t.soft() } else { self.t.text };
+            self.p.text(&d.to_string(), c, 10.5, if d == today { 700 } else { 500 }, Center, ink);
+        }
+    }
+
+    pub fn rings(&mut self) {
+        let (w, s) = (crate::widgets::WIDE, self.s);
+        self.hits.push((rect(0.0, 0.0, w, 104.0), Act::Go("taskmgr.exe")));
+        let b = &s.battery;
+        let power = if b.plugged { GOOD } else if b.percent <= 20 { BAD } else { GOOD };
+        let mut all = vec![("Processor", s.load.cpu, self.t.accent), ("Memory", s.load.mem, Rgba::hex(0xbf5af2)), ("Disk", s.disk, WARN)];
+        if b.present {
+            all.insert(0, (if b.plugged { "Charger" } else { "Battery" }, b.percent as f32 / 100.0, power));
+        }
+        let each = w / all.len() as f32;
+        for (i, (name, v, c)) in all.into_iter().enumerate() {
+            let mid = (each * (i as f32 + 0.5), 42.0);
+            self.p.arc(mid, 25.0, 1.0, 6.0, self.t.text.a(0.12));
+            self.p.arc(mid, 25.0, v, 6.0, c);
+            self.p.text(&format!("{:.0}", v * 100.0), rect(mid.0 - 25.0, 32.0, 50.0, 20.0), 14.0, 600, Center, self.t.text);
+            self.p.text(name, rect(mid.0 - each / 2.0, 76.0, each, 18.0), 11.0, 500, Center, self.t.soft());
+        }
+    }
+
+    /// A hill over a line, from values between 0 and 1.
+    fn hills(&self, r: Rect, v: &[f32], c: Rgba) {
+        let step = r.w / v.len().max(1) as f32;
+        for (i, v) in v.iter().enumerate() {
+            let h = v.clamp(0.0, 1.0) * r.h;
+            let x = r.x + step * i as f32;
+            self.p.fill(rect(x, r.bottom() - h, step + 0.5, h), 0.0, c.a(0.28));
+            if h > 0.5 {
+                self.p.fill(rect(x, r.bottom() - h, step + 0.5, 1.6), 0.0, c);
+            }
+        }
+        self.p.fill(rect(r.x, r.bottom(), r.w, 1.0), 0.0, self.t.text.a(0.15));
+    }
+
+    /// How much of the plan is used, as a bar.
+    fn limit(&self, r: Rect, name: &str, l: &crate::ai::Limit, asked: i64) {
+        let now = crate::ai::now();
+        let (part, mut text) = l.left(now, asked);
+        if l.resets > now {
+            text += &format!("  ·  new in {}", crate::ai::span(l.resets - now));
+        }
+        self.p.text(name, rect(r.x, r.y, 90.0, 18.0), 12.5, 500, Left, self.t.text);
+        self.p.text(&text, rect(r.x + 60.0, r.y, r.w - 60.0, 18.0), 12.0, 400, Right, self.t.soft());
+        self.p.fill(rect(r.x, r.y + 21.0, r.w, 6.0), 3.0, self.t.text.a(0.14));
+        self.p.fill(rect(r.x, r.y + 21.0, r.w * part.min(1.0), 6.0), 3.0, if part > 0.9 { BAD } else if part > 0.7 { WARN } else { GOOD });
+    }
+
+    /// The widget on the desktop.
+    pub fn tokens(&mut self) {
+        let Some(a) = &self.s.ai else { return };
+        let w = crate::widgets::WIDE;
+        self.hits.push((rect(0.0, 0.0, w, 104.0), Act::Activity));
+        self.p.text("Claude today", rect(16.0, 12.0, 120.0, 16.0), 11.5, 600, Left, self.t.soft());
+        self.p.text(&crate::ai::money(a.today.cost), rect(16.0, 27.0, 130.0, 30.0), 22.0, 600, Left, self.t.text);
+        self.p.text(&format!("{} tokens", crate::ai::count(a.today.fresh + a.today.cached)), rect(16.0, 57.0, 130.0, 16.0), 11.5, 400, Left, self.t.soft());
+        let most = a.graph.iter().copied().fold(0.01, f32::max);
+        let v: Vec<f32> = a.graph.iter().map(|x| x / most).collect();
+        self.hills(rect(150.0, 16.0, w - 166.0, 54.0), &v, self.t.accent);
+        let now = crate::ai::now();
+        let mut x = 16.0;
+        for (name, l) in [("5 hours", &a.session), ("Week", &a.weekly)] {
+            let Some(l) = l else { continue };
+            let (part, text) = l.left(now, a.asked);
+            let half = (w - 48.0) / 2.0;
+            self.p.text(&format!("{name}: {text}"), rect(x, 74.0, half, 14.0), 11.0, 500, Left, self.t.text.a(0.85));
+            self.p.fill(rect(x, 90.0, half, 4.0), 2.0, self.t.text.a(0.14));
+            self.p.fill(rect(x, 90.0, half * part.min(1.0), 4.0), 2.0, if part > 0.9 { BAD } else if part > 0.7 { WARN } else { GOOD });
+            x += half + 16.0;
+        }
+    }
+
+    pub fn activity(&mut self) {
+        use crate::{ai, traffic};
+        let s = self.s;
+        let soft = self.t.soft();
+        let g = self.group(PAD, 12.0, ACTIVITY, "AI tokens, Claude Code");
+        let (x, w) = (g.x + 14.0, g.w - 28.0);
+        if let Some(a) = &s.ai {
+            self.p.text(&ai::money(a.today.cost), rect(x, g.y + 8.0, 150.0, 30.0), 22.0, 600, Left, self.t.text);
+            self.p.text("today, at API prices", rect(x + 110.0, g.y + 14.0, w - 110.0, 20.0), 12.0, 400, Right, soft);
+            let most = a.graph.iter().copied().fold(0.01, f32::max);
+            let v: Vec<f32> = a.graph.iter().map(|x| x / most).collect();
+            self.hills(rect(x, g.y + 44.0, w, 70.0), &v, self.t.accent);
+            self.p.text("24 hours ago", rect(x, g.y + 116.0, 100.0, 16.0), 11.0, 400, Left, soft);
+            self.p.text("now", rect(x, g.y + 116.0, w, 16.0), 11.0, 400, Right, soft);
+            let mut y = g.y + 138.0;
+            for (name, l) in [("5 hours", &a.session), ("Week", &a.weekly)] {
+                if let Some(l) = l {
+                    self.limit(rect(x, y, w, 30.0), name, l, a.asked);
+                    y += 35.0;
+                }
+            }
+            if a.asked > 0 {
+                self.p.text(&format!("Limits as Claude Code saw them {} ago", ai::span(ai::now() - a.asked)), rect(x, y - 2.0, w, 16.0), 11.0, 400, Left, self.t.text.a(0.45));
+                y += 22.0;
+            }
+            let row = |y: f32, name: &str, v: &ai::Sum, strong: bool| {
+                self.p.text(name, rect(x, y, w - 130.0, 21.0), 12.5, if strong { 600 } else { 400 }, Left, self.t.text);
+                self.p.text(&ai::count(v.fresh + v.cached), rect(x, y, w - 62.0, 21.0), 12.0, 400, Right, soft);
+                self.p.text(&ai::money(v.cost), rect(x, y, w, 21.0), 12.5, 500, Right, self.t.text);
+            };
+            for (name, v) in [("Today", &a.today), ("7 days", &a.week), ("30 days", &a.month)] {
+                row(y, name, v, true);
+                y += 21.0;
+            }
+            y += 6.0;
+            self.p.text("Last 7 days", rect(x, y, w, 18.0), 11.5, 600, Left, soft);
+            y += 19.0;
+            for (name, v) in a.models.iter().take(3).map(|m| (ai::spoken(&m.0), m.1)).chain(a.projects.iter().take(10).cloned()) {
+                if y + 21.0 > g.bottom() - 4.0 {
+                    break;
+                }
+                row(y, &name, &v, false);
+                y += 21.0;
+            }
+        } else {
+            self.p.text("Nothing read yet.", rect(x, g.y + 10.0, w, 24.0), 13.0, 400, Left, soft);
+        }
+        let g = self.group(2.0 * PAD + COLUMN, 12.0, ACTIVITY, "Network");
+        let (x, up) = (g.x + 14.0, Rgba::hex(UP));
+        let t = &s.traffic;
+        let now = t.points.back().copied().unwrap_or_default();
+        for (i, (name, v, c)) in [("Down", now.0, self.t.accent), ("Up", now.1, up)].into_iter().enumerate() {
+            let x = x + w / 2.0 * i as f32;
+            self.p.fill(rect(x, g.y + 14.0, 8.0, 8.0), 4.0, c);
+            self.p.text(name, rect(x + 13.0, g.y + 9.0, 60.0, 18.0), 11.5, 500, Left, soft);
+            self.p.text(&traffic::speed(v), rect(x, g.y + 25.0, w / 2.0, 24.0), 17.0, 600, Left, self.t.text);
+        }
+        let r = rect(x, g.y + 60.0, w, 80.0);
+        let most = self.flow(r, &self.live(traffic::POINTS), 50_000.0);
+        self.p.text(&format!("top {}", traffic::speed(most)), rect(x, r.bottom() + 3.0, w, 16.0), 11.0, 400, Left, soft);
+        self.p.text("last 5 minutes", rect(x, r.bottom() + 3.0, w, 16.0), 11.0, 400, Right, soft);
+        let mut y = r.bottom() + 28.0;
+        self.p.text(&format!("Programs, {}", ["today", "24 hours", "7 days", "30 days"][s.watch.range]), rect(x, y, w, 18.0), 11.5, 600, Left, soft);
+        self.p.text("down and up", rect(x, y, w, 18.0), 11.0, 400, Right, soft);
+        y += 20.0;
+        for u in &s.watch.programs {
+            if y + 22.0 > g.bottom() - 44.0 {
+                break;
+            }
+            self.p.text(&u.name, rect(x, y, w - 70.0, 22.0), 12.5, 400, Left, if u.blocked { BAD } else { self.t.text });
+            self.p.text(&traffic::size(u.down + u.up), rect(x, y, w, 22.0), 12.5, 500, Right, self.t.text);
+            y += 22.0;
+        }
+        self.chip("Network Monitor…", rect(x, g.bottom() - 38.0, w, 28.0), false, Act::Network);
+    }
+
+    // ───── network ─────
+
+    /// A titled button in a line; red if it wants care.
+    fn button(&mut self, r: Rect, word: &str, strong: bool, a: Act) {
+        let hot = self.hit(r, a);
+        self.p.fill(r, 7.0, if strong { BAD } else { self.t.text.a(if hot { 0.18 } else { 0.09 }) });
+        self.p.text(word, r, 12.0, 500, Center, if strong { Rgba::hex(0xffffff) } else { self.t.text });
+    }
+    /// Down and up over each other; the newest is at the right edge.
+    fn flow(&self, r: Rect, v: &[(f32, f32)], least: f32) -> f32 {
+        let most = v.iter().map(|p| p.0.max(p.1)).fold(least, f32::max);
+        for (f, c) in [((|p| p.0) as fn(&(f32, f32)) -> f32, self.t.accent), (|p| p.1, Rgba::hex(UP))] {
+            self.hills(r, &v.iter().map(|p| f(p) / most).collect::<Vec<_>>(), c);
+        }
+        most
+    }
+    fn live(&self, n: usize) -> Vec<(f32, f32)> {
+        let p = &self.s.traffic.points;
+        std::iter::repeat_n((0.0, 0.0), n.saturating_sub(p.len())).chain(p.iter().skip(p.len().saturating_sub(n)).copied()).collect()
+    }
+    fn small_net(&self, r: Rect) {
+        self.flow(r, &self.live(24), 50_000.0);
+        if self.s.unseen {
+            self.p.fill(rect(r.right() - 3.0, r.y - 3.0, 7.0, 7.0), 3.5, WARN);
+        }
+    }
+
+    pub fn network(&mut self) {
+        let s = self.s;
+        let w = 2.0 * COLUMN + PAD;
+        for (i, name) in ["Traffic", "Map", "Devices", "Alerts"].into_iter().enumerate() {
+            self.chip(name, rect(PAD + 92.0 * i as f32, 14.0, 86.0, 28.0), s.tab == i, Act::Tab(i));
+        }
+        let now = s.traffic.points.back().copied().unwrap_or_default();
+        let mut x = PAD + w;
+        for (v, c) in [(now.1, Rgba::hex(UP)), (now.0, self.t.accent)] {
+            let text = crate::traffic::speed(v);
+            x -= 84.0;
+            self.p.fill(rect(x, 24.0, 8.0, 8.0), 4.0, c);
+            self.p.text(&text, rect(x + 13.0, 14.0, 74.0, 28.0), 13.0, 600, Left, self.t.text);
+        }
+        let body = rect(PAD, 54.0, w, NETWORK - 54.0 - PAD);
+        match s.tab {
+            1 => self.net_map(body),
+            2 => self.net_devices(body),
+            3 => self.net_alerts(body),
+            _ => self.net_traffic(body),
+        }
+    }
+
+    fn net_traffic(&mut self, b: Rect) {
+        use crate::{traffic::size, watch::RANGES};
+        let s = self.s;
+        let (n, soft) = (&s.watch, self.t.soft());
+        let g = rect(b.x, b.y, b.w, 178.0);
+        self.p.fill(g, 12.0, self.t.card());
+        for (i, name) in RANGES.into_iter().enumerate() {
+            self.chip(name, rect(g.right() - 12.0 - 78.0 * (4 - i) as f32 + 4.0, g.y + 10.0, 74.0, 24.0), n.range == i, Act::Range(i));
+        }
+        let (x, w) = (g.x + 14.0, g.w - 28.0);
+        let r = rect(x, g.y + 48.0, w, 100.0);
+        let edge = |l: &str, m: &str, rt: &str| {
+            for (t, a) in [(l, Left), (m, Center), (rt, Right)] {
+                self.p.text(t, rect(x, r.bottom() + 5.0, w, 16.0), 11.0, 400, a, soft);
+            }
+        };
+        let label = if n.range == 0 {
+            let most = self.flow(r, &self.live(crate::traffic::POINTS), 50_000.0);
+            edge("5 minutes ago", &format!("top {}", crate::traffic::speed(most)), "now");
+            format!("Since Glide started: {} down, {} up", size(s.traffic.total.0), size(s.traffic.total.1))
+        } else {
+            let v: Vec<_> = n.bars.iter().map(|b| (b.0 as f32, b.1 as f32)).collect();
+            let most = self.flow(r, &v, 1e6);
+            let step = w / v.len().max(1) as f32;
+            let mut seen = n.picked;
+            for i in 0..v.len() {
+                let c = rect(r.x + step * i as f32, r.y, step, r.h + 20.0);
+                if self.hit(c, Act::Column(i)) {
+                    seen = Some(i);
+                }
+                if n.picked == Some(i) || seen == Some(i) {
+                    self.p.fill(rect(c.x, r.y, step, r.h), 0.0, self.t.text.a(if n.picked == Some(i) { 0.16 } else { 0.08 }));
+                }
+            }
+            let unit = if n.range == 3 { "a day" } else { "an hour" };
+            edge(&when(n.from, n.range == 3), &format!("top {} {unit}", size(most as u64)), "now");
+            match seen.and_then(|i| Some((i, n.bars.get(i)?))) {
+                Some((i, v)) => format!("{}: {} down, {} up", when(n.from + n.step * i as i64, n.range == 3), size(v.0), size(v.1)),
+                None => {
+                    let sum = n.bars.iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+                    format!("{} down, {} up", size(sum.0), size(sum.1))
+                }
+            }
+        };
+        self.p.text(&label, rect(x, g.y + 10.0, w - 318.0, 24.0), 13.5, 600, Left, self.t.text);
+
+        let g = rect(b.x, g.bottom() + 10.0, b.w, b.bottom() - g.bottom() - 10.0);
+        self.p.fill(g, 12.0, self.t.card());
+        let title = match (n.range, n.picked) {
+            (0, _) => "Programs, today".to_string(),
+            (3, Some(i)) => format!("Programs, {}", when(n.from + n.step * i as i64, true)),
+            (_, Some(i)) => format!("Programs, {}, one hour", when(n.from + n.step * i as i64, false)),
+            (i, None) => format!("Programs, {}", ["", "last 24 hours", "last 7 days", "last 30 days"][i]),
+        };
+        let y = g.y + 8.0;
+        self.p.text(&title, rect(x, y, 300.0, 20.0), 12.0, 600, Left, soft);
+        for (t, at) in [("online", 330.0), ("down", 414.0), ("up", 498.0)] {
+            self.p.text(t, rect(x, y, at, 20.0), 11.0, 400, Right, soft);
+        }
+        let most = n.programs.iter().map(|p| p.down + p.up).max().unwrap_or(0).max(1) as f32;
+        let mut y = y + 22.0;
+        for p in &n.programs {
+            if y + LINE > g.bottom() - 4.0 {
+                break;
+            }
+            let part = (p.down + p.up) as f32 / most;
+            self.p.fill(rect(x - 6.0, y + 3.0, (508.0 * part).max(6.0), LINE - 6.0), 6.0, if p.blocked { BAD.a(0.22) } else { self.t.accent.a(0.20) });
+            self.p.text(&p.name, rect(x, y, 290.0, LINE), 13.0, 400, Left, self.t.text);
+            if p.open > 0 {
+                self.p.text(&p.open.to_string(), rect(x, y, 330.0, LINE), 12.5, 500, Right, GOOD);
+            }
+            self.p.text(&size(p.down), rect(x, y, 414.0, LINE), 12.5, 500, Right, self.t.text);
+            self.p.text(&size(p.up), rect(x, y, 498.0, LINE), 12.5, 500, Right, soft);
+            // Without its own services Windows has no network at all.
+            let system = p.files.iter().any(|f| f.to_lowercase().contains(":\\windows\\"));
+            if p.blocked || (!p.files.is_empty() && !system) {
+                self.button(rect(g.right() - 14.0 - 60.0, y + 3.0, 60.0, LINE - 6.0), if p.blocked { "Allow" } else { "Block" }, p.blocked, Act::Block(p.key.clone()));
+            }
+            y += LINE;
+        }
+        if n.programs.is_empty() {
+            self.p.text("Asking Windows…", rect(x, y, 300.0, LINE), 13.0, 400, Left, soft);
+        }
+    }
+
+    fn net_map(&mut self, b: Rect) {
+        use crate::geo;
+        let soft = self.t.soft();
+        let (x, w) = (b.x + 14.0, b.w - 28.0);
+        let step = w / geo::DOTS.0 as f32;
+        let g = rect(b.x, b.y, b.w, step * geo::DOTS.1 as f32 + 20.0);
+        self.p.fill(g, 12.0, self.t.card());
+        for i in 0..geo::DOTS.0 * geo::DOTS.1 {
+            let (c, l) = (i % geo::DOTS.0, i / geo::DOTS.0);
+            if geo::land(c, l) {
+                self.p.fill(rect(x + step * c as f32, g.y + 10.0 + step * l as f32, step * 0.62, step * 0.62), step * 0.31, self.t.text.a(0.26));
+            }
+        }
+        let all = &self.s.watch.places;
+        for p in all.iter().rev() {
+            let Some(c) = geo::country(p.country) else { continue };
+            let at = (x + (c.at.0 + 180.0) / 2.5 * step, g.y + 10.0 + (80.0 - c.at.1) / 2.5 * step);
+            let r = 5.0 + (p.count as f32).sqrt().min(9.0);
+            self.p.fill(rect(at.0 - r, at.1 - r, 2.0 * r, 2.0 * r), r, self.t.accent.a(0.35));
+            self.p.fill(rect(at.0 - 3.5, at.1 - 3.5, 7.0, 7.0), 3.5, self.t.accent);
+        }
+        let g = rect(b.x, g.bottom() + 10.0, b.w, b.bottom() - g.bottom() - 10.0);
+        self.p.fill(g, 12.0, self.t.card());
+        self.p.text("Connected now", rect(x, g.y + 8.0, 200.0, 20.0), 12.0, 600, Left, soft);
+        self.p.text("connections", rect(x, g.y + 8.0, 250.0, 20.0), 11.0, 400, Right, soft);
+        let mut y = g.y + 30.0;
+        let room = ((g.bottom() - 26.0 - y) / LINE) as usize;
+        // If they do not all fit, the last line names the rest.
+        let shown = if all.len() > room { room.saturating_sub(1) } else { room };
+        for p in all.iter().take(shown) {
+            self.p.text(geo::country(p.country).map_or("Not known", |c| c.name), rect(x, y, 190.0, LINE), 13.0, 500, Left, self.t.text);
+            self.p.text(&p.count.to_string(), rect(x, y, 250.0, LINE), 12.5, 500, Right, self.t.text);
+            self.p.text(&p.programs.iter().cloned().collect::<Vec<_>>().join(", "), rect(x + 268.0, y, w - 268.0, LINE), 12.5, 400, Left, soft);
+            y += LINE;
+        }
+        if all.len() > shown {
+            let rest: Vec<_> = all[shown..].iter().map(|p| geo::country(p.country).map_or("not known", |c| c.name)).collect();
+            self.p.text(&format!("Also: {}", rest.join(", ")), rect(x, y, w, LINE), 12.5, 400, Left, soft);
+        }
+        if all.is_empty() {
+            self.p.text("Nothing at the moment.", rect(x, y, 300.0, LINE), 13.0, 400, Left, soft);
+        }
+        self.p.text("Where an address is registered. The computer behind it can be somewhere else.", rect(x, g.bottom() - 24.0, w, 18.0), 11.5, 400, Left, self.t.text.a(0.5));
+    }
+
+    fn net_devices(&mut self, b: Rect) {
+        let n = &self.s.watch;
+        let soft = self.t.soft();
+        let (x, w) = (b.x + 14.0, b.w - 28.0);
+        let g = rect(b.x, b.y, b.w, 62.0);
+        self.p.fill(g, 12.0, self.t.card());
+        self.p.text(if n.network.is_empty() { "No network" } else { &n.network }, rect(x, g.y + 9.0, w - 130.0, 24.0), 15.0, 600, Left, self.t.text);
+        let (words, c) = match n.protected {
+            _ if n.network.is_empty() => ("", soft),
+            Some(true) => ("Wi-Fi with a password", GOOD),
+            Some(false) => ("Wi-Fi without a password: others can listen", WARN),
+            None => ("Cable", soft),
+        };
+        self.p.text(words, rect(x, g.y + 32.0, w - 130.0, 20.0), 12.5, 500, Left, c);
+        let r = rect(g.right() - 14.0 - 116.0, g.y + 17.0, 116.0, 28.0);
+        if n.scanning {
+            self.p.text("Looking…", r, 13.0, 500, Center, soft);
+        } else if !n.network.is_empty() {
+            self.chip("Who is here?", r, false, Act::Scan);
+        }
+        let g = rect(b.x, g.bottom() + 10.0, b.w, b.bottom() - g.bottom() - 10.0);
+        self.p.fill(g, 12.0, self.t.card());
+        self.p.text(&format!("{} devices", n.devices.len()), rect(x, g.y + 8.0, 200.0, 20.0), 12.0, 600, Left, soft);
+        self.p.text("last seen", rect(x, g.y + 8.0, w, 20.0), 11.0, 400, Right, soft);
+        let mut y = g.y + 30.0;
+        let now = crate::ai::now();
+        for d in &n.devices {
+            if y + LINE > g.bottom() - 26.0 {
+                break;
+            }
+            let ago = now - d.last;
+            self.p.fill(rect(x, y + 10.0, 8.0, 8.0), 4.0, if ago < 600 { GOOD } else { self.t.text.a(0.25) });
+            self.p.text(&d.name, rect(x + 16.0, y, 230.0, LINE), 13.0, 500, Left, self.t.text);
+            self.p.text(&d.ip, rect(x + 254.0, y, 110.0, LINE), 12.5, 400, Left, self.t.text);
+            self.p.text(&d.mac, rect(x + 368.0, y, 130.0, LINE), 12.0, 400, Left, soft);
+            let text = if ago < 60 { "now".into() } else { format!("{} ago", crate::ai::span(ago)) };
+            self.p.text(&text, rect(x, y, w, LINE), 12.0, 400, Right, soft);
+            y += LINE;
+        }
+        let words = if n.scanned { "You are told when a new one is seen. This laptop is not in the list." } else { "Seen by chance. “Who is here?” asks every address of this network." };
+        self.p.text(words, rect(x, g.bottom() - 24.0, w, 18.0), 11.5, 400, Left, self.t.text.a(0.5));
+    }
+
+    fn net_alerts(&mut self, b: Rect) {
+        let s = self.s;
+        let soft = self.t.soft();
+        let (x, w) = (b.x + 14.0, b.w - 28.0);
+        let g = rect(b.x, b.y, b.w, OPTION * 3.0 + 8.0);
+        self.p.fill(g, 12.0, self.t.card());
+        self.toggle(g.y + 4.0, g, "Show a short message when something is new", s.cfg.tell_network, Act::Set(Opt::Tell));
+        self.toggle(g.y + 4.0 + OPTION, g, "Small graph in the menu bar", s.cfg.show_network, Act::Set(Opt::Net));
+        self.toggle(g.y + 4.0 + OPTION * 2.0, g, if s.watch.closed { "Everything is blocked: no internet" } else { "Block everything" }, s.watch.closed, Act::BlockAll);
+        let g = rect(b.x, g.bottom() + 10.0, b.w, b.bottom() - g.bottom() - 10.0);
+        self.p.fill(g, 12.0, self.t.card());
+        let mut y = g.y + 8.0;
+        for e in &s.watch.events {
+            if y + LINE > g.bottom() - 4.0 {
+                break;
+            }
+            self.p.fill(rect(x, y + 10.0, 8.0, 8.0), 4.0, if e.bad { WARN } else { self.t.accent });
+            self.p.text(&e.text, rect(x + 16.0, y, w - 130.0, LINE), 12.5, if e.bad { 600 } else { 400 }, Left, self.t.text);
+            self.p.text(&when(e.at, false), rect(x, y, w, LINE), 12.0, 400, Right, soft);
+            y += LINE;
+        }
+        if s.watch.events.is_empty() {
+            self.p.text("Nothing new so far.", rect(x, y, w, LINE), 13.0, 400, Left, soft);
+        }
+    }
+
+    pub fn player(&mut self) {
+        let Some(m) = &self.s.media else { return };
+        let w = crate::widgets::WIDE;
+        self.hits.push((rect(0.0, 0.0, w, 104.0), Act::Home));
+        self.cover(rect(14.0, 14.0, 76.0, 76.0), 12.0);
+        self.p.text(&m.title, rect(104.0, 14.0, w - 118.0, 20.0), 14.0, 600, Left, self.t.text);
+        self.p.text(&m.artist, rect(104.0, 34.0, w - 118.0, 18.0), 12.0, 400, Left, self.t.soft());
+        self.player_buttons(98.0, 57.0, m.playing, m.can);
+    }
+
+    pub fn menu(&mut self, key: &str, w: f32) {
+        let wins: Vec<_> = self.s.wins.iter().filter(|x| x.key == key).take(8).collect();
+        let mut y = 6.0;
+        self.p.text(&self.s.name(key), rect(18.0, y, w - 36.0, LINE), 12.5, 600, Left, self.t.soft());
+        y += LINE;
+        for win in &wins {
+            let r = rect(6.0, y, w - 12.0, LINE);
+            let hot = self.hit(r, Act::Focus(win.hwnd));
+            if hot {
+                self.p.fill(r, 6.0, self.t.accent);
+            }
+            // The red button of a Mac window.
+            let dot = rect(r.x + 12.0, r.mid().1 - 6.0, 12.0, 12.0);
+            let over = self.hit(dot.inset(-6.0), Act::Close(win.hwnd));
+            self.p.fill(dot, 6.0, Rgba::hex(0xff5f57));
+            if over {
+                self.p.symbol(sym::CLOSE, dot, 6.5, Rgba::hex(0x4d0000));
+            }
+            self.p.text(&win.title, rect(r.x + 34.0, r.y, r.w - 42.0, r.h), 13.5, 400, Left, if hot { self.t.on_accent } else { self.t.text });
+            y += LINE;
+        }
+        for l in menu_lines(self.s, key) {
+            match l {
+                None => {
+                    self.rule(y, w);
+                    y += 9.0;
+                }
+                Some((name, Some(a))) => {
+                    self.line(y, w, &name, a);
+                    y += LINE;
+                }
+                Some((name, None)) => {
+                    self.p.text(&name, rect(18.0, y, w - 36.0, LINE), 13.5, 400, Left, self.t.text.a(0.35));
+                    y += LINE;
+                }
+            }
+        }
+    }
+}
+
+/// Menus that belong to no program.
+pub const LAUNCHPAD: &str = "glide:launchpad";
+pub const DOCK: &str = "glide:dock";
+
+/// What can be done; `None` is a line, and something without an act cannot be done now.
+fn menu_lines(s: &State, key: &str) -> Vec<Option<(String, Option<Act>)>> {
+    let l = |name: &str, a: Act| Some((name.to_string(), Some(a)));
+    let c = &s.cfg;
+    match key {
+        TRASH => vec![
+            l("Open", Act::Go(TRASH)),
+            None,
+            match s.bin {
+                0 => Some(("Bin Is Empty".into(), None)),
+                1 => l("Empty Bin… (1 item)", Act::EmptyBin),
+                n => l(&format!("Empty Bin… ({n} items)"), Act::EmptyBin),
+            },
+        ],
+        LAUNCHPAD => vec![l("Show All Apps", Act::Start), l("Add or Remove Apps…", Act::Go("ms-settings:appsfeatures")), None, l("Glide Settings…", Act::Settings)],
+        DOCK => {
+            let turn = |what: &str, on: bool| format!("Turn {what} {}", if on { "Off" } else { "On" });
+            let mut v = vec![l(&turn("Hiding", c.autohide), Act::Set(Opt::AutoHide)), l(&turn("Magnification", c.magnify), Act::Set(Opt::Magnify)), l(&turn("Full Screen", c.fullscreen), Act::Set(Opt::FullScreen)), None];
+            for (i, name) in ["Small Icons", "Medium Icons", "Large Icons"].into_iter().enumerate() {
+                v.push(if c.dock_size == SIZES[i] { Some((name.into(), None)) } else { l(name, Act::Set(Opt::Size(i as u8))) });
+            }
+            v.extend([None, l("Dock Settings…", Act::Settings)]);
+            v
+        }
+        _ => {
+            let k = || key.to_string();
+            let wins: Vec<_> = s.wins.iter().filter(|x| x.key == key).collect();
+            let mut v = vec![];
+            if !wins.is_empty() {
+                v.extend([None, l("Show All Windows", Act::Windows(k())), l("Hide", Act::Hide(k())), None]);
+                if c.lights && ![crate::apps::TERMINAL, crate::apps::FILES].contains(&key) {
+                    v.push(l(if c.lights_off.contains(&k()) { "Use Coloured Buttons" } else { "Use Windows Buttons" }, Act::Buttons(k())));
+                }
+            }
+            v.push(l(if wins.is_empty() { "Open" } else { "New Window" }, Act::OpenNew(k())));
+            v.push(l("Open as Administrator", Act::Admin(k())));
+            if s.file_of(key).is_some() {
+                v.push(l("Show in Explorer", Act::Reveal(k())));
+            }
+            v.extend([None, l(if c.pins.contains(&k()) { "Remove from Dock" } else { "Keep in Dock" }, Act::Pin(k()))]);
+            if !wins.is_empty() {
+                v.extend([None, l("Quit", Act::CloseAll(k()))]);
+            }
+            v
+        }
+    }
+}
+
+const QUERY: f32 = 20.0;
+pub const QUERY_SIZE: f32 = QUERY;
+pub const TRASH: &str = "shell:RecycleBinFolder";
+
+/// The menu under the mark; `None` is a line.
+const SYSTEM: &[Option<(&str, Act)>] = &[
+    Some(("About This PC", Act::Go("ms-settings:about"))),
+    None,
+    Some(("System Settings…", Act::Go("ms-settings:"))),
+    Some(("Microsoft Store…", Act::Go("ms-windows-store:"))),
+    None,
+    Some(("Memory and Startup…", Act::Memory)),
+    Some(("AI Tokens…", Act::Activity)),
+    Some(("Network Monitor…", Act::Network)),
+    Some(("Force Quit…", Act::Go("taskmgr.exe"))),
+    None,
+    Some(("Sleep", Act::Sleep)),
+    Some(("Restart…", Act::Restart)),
+    Some(("Shut Down…", Act::ShutDown)),
+    None,
+    Some(("Lock Screen", Act::Lock)),
+    None,
+    Some(("Glide Settings…", Act::Settings)),
+    Some(("Quit Glide", Act::Quit)),
+];
+
+/// "28 Dec, 14:00" on this laptop.
+fn when(at: i64, only_day: bool) -> String {
+    const DAY: i64 = 86_400;
+    let zone = -crate::ai::midnight(crate::ai::now()).rem_euclid(DAY);
+    let zone = if zone < -DAY / 2 { zone + DAY } else { zone };
+    let here = at + zone;
+    let (_, m, d) = civil(here.div_euclid(DAY));
+    let day = format!("{d} {}", &MONTHS[m as usize - 1][..3]);
+    let s = here.rem_euclid(DAY);
+    if only_day { day } else { format!("{day}, {:02}:{:02}", s / 3600, s / 60 % 60) }
+}
+
+/// Year, month and day so many days after 1 January 1970.
+fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let e = z.rem_euclid(146_097);
+    let y = (e - e / 1460 + e / 36_524 - e / 146_096) / 365;
+    let n = e - (365 * y + y / 4 - y / 100);
+    let m = (5 * n + 2) / 153;
+    let month = if m < 10 { m + 3 } else { m - 9 };
+    (y + era * 400 + (month <= 2) as i64, month, n - (153 * m + 2) / 5 + 1)
+}
+
+#[cfg(test)]
+#[test]
+fn days_have_dates() {
+    assert_eq!((civil(0), civil(20_815), civil(19_782)), ((1970, 1, 1), (2026, 12, 28), (2024, 2, 29)));
+}
+
+fn battery_words(b: &crate::sys::Battery, design: Option<u32>) -> (String, String) {
+    let time = b.minutes.map(|m| if m >= 60 { format!("{} h {:02} min", m / 60, m % 60) } else { format!("{m} min") });
+    let head = match (b.plugged, b.charging) {
+        (_, true) => time.map_or("Charging".into(), |t| format!("Full in {t}")),
+        (true, _) => "Plugged in".into(),
+        _ => time.map_or("On battery".into(), |t| format!("{t} left")),
+    };
+    let mut more = vec![];
+    if b.watts.abs() >= 0.5 {
+        more.push(format!("{:.1} W {}", b.watts.abs(), if b.watts > 0.0 { "in" } else { "out" }));
+    }
+    if let Some(d) = design.filter(|d| *d > 0 && b.full_mwh > 0) {
+        more.push(format!("health {:.0}%", (b.full_mwh as f32 / d as f32 * 100.0).min(100.0)));
+    }
+    (head, more.join("  ·  "))
+}
+
+/// The canvas of the dock: the glass at rest, and room for icons to grow and for their names.
+pub fn dock_size(s: &State) -> (f32, f32) {
+    (s.dock_row(false).width + 240.0, s.shelf() + 92.0)
+}
+
+/// How large the panel wants to be; `None` if there is none.
+pub fn panel_size(s: &State) -> Option<(f32, f32)> {
+    Some(match (&s.panel, &s.toast) {
+        (Some(Panel::Home), _) => (PAD + 336.0 + 16.0 + 252.0 + PAD, PAD + 124.0 + 8.0 + 88.0 + 8.0 + 84.0 + PAD),
+        (Some(Panel::Start), _) => {
+            let n = s.found.len();
+            let rows = if s.query.trim().is_empty() { CELL * n.min(SHOWN).div_ceil(COLUMNS) as f32 } else { ROW * n.min(ROWS) as f32 };
+            (640.0, FIELD + if n > 0 { rows + 12.0 } else { 0.0 })
+        }
+        (Some(Panel::Menu(key)), _) => {
+            let n = s.wins.iter().filter(|w| w.key == *key).count().min(8) as f32;
+            (290.0, 12.0 + LINE * (1.0 + n) + menu_lines(s, key).iter().map(|l| if l.is_some() { LINE } else { 9.0 }).sum::<f32>())
+        }
+        (Some(Panel::Bar(..)), _) => {
+            let all = s.bar_lines();
+            let most = |f: fn(&crate::menus::Line) -> usize| all.iter().flatten().map(f).max().unwrap_or(0) as f32;
+            let w = most(|l| l.name.chars().count()) * 7.4 + most(|l| l.keys.chars().count()) * 7.4 + 66.0;
+            (w.clamp(190.0, 460.0), 12.0 + all.iter().map(|l| if l.is_some() { LINE } else { 9.0 }).sum::<f32>())
+        }
+        (Some(Panel::Quick), _) => (372.0, PAD + 62.0 * 3.0 + 6.0 + ROW * 2.0 + 8.0 + 48.0 + 32.0 + 12.0),
+        (Some(Panel::Settings), _) => (2.0 * COLUMN + 3.0 * PAD, 486.0 + 2.0 * OPTION),
+        (Some(Panel::Activity), _) => (2.0 * COLUMN + 3.0 * PAD, 12.0 + 24.0 + ACTIVITY + PAD),
+        (Some(Panel::Network), _) => (2.0 * COLUMN + 3.0 * PAD, NETWORK),
+        (Some(Panel::Memory), _) => (2.0 * COLUMN + 3.0 * PAD, 12.0 + 24.0 + 62.0 + LINE * (crate::memory::SHOWN + IDLE) as f32 + 10.0 + 10.0 + 24.0 + 8.0 + PAD),
+        (Some(Panel::System), _) => (240.0, 12.0 + SYSTEM.iter().map(|i| if i.is_some() { LINE } else { 9.0 }).sum::<f32>()),
+        (None, Some(t)) => (if t.value.is_some() { 240.0 } else { (t.width + 66.0).clamp(160.0, 420.0) }, NOTE),
+        (None, None) => return None,
+    })
+}
+
+/// Which picture the panel shows; another one fades in.
+pub fn panel_kind(s: &State) -> u32 {
+    match (&s.panel, &s.toast) {
+        (Some(Panel::Home), _) => 1,
+        (Some(Panel::Start), _) => 2,
+        (Some(Panel::Menu(_)), _) => 3,
+        (Some(Panel::Quick), _) => 4,
+        (Some(Panel::System), _) => 5,
+        (Some(Panel::Settings), _) => 6,
+        (Some(Panel::Memory), _) => 7,
+        (Some(Panel::Activity), _) => 8,
+        (Some(Panel::Network), _) => 9,
+        (Some(Panel::Bar(i, sub)), _) => 20 + *i as u32 + sub.map_or(0, |s| 40 * (s as u32 + 1)),
+        (_, t) => 100 + t.as_ref().map_or(0, |t| t.symbol),
+    }
+}

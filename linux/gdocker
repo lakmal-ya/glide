@@ -1,0 +1,37 @@
+#!/bin/bash
+# docker build, without waiting for the Windows disk.
+#   gdocker build -t name .          gdocker compose build
+# The folder is kept as a copy on the Linux disk; only what changed is sent. The copy goes one
+# way, from Windows to Linux, so this is for building. Run containers with plain docker.
+set -euo pipefail
+glide=$(ls -d /mnt/c/Users/*/AppData/Local/Programs/Glide/glide.exe 2>/dev/null | head -1)
+case "${1:-} ${2:-}" in
+    "build "*|"buildx build"|"compose build") ;;
+    *) exec docker "$@" ;;
+esac
+# On the Linux disk already, or no Glide: nothing to gain.
+if [[ $PWD != /mnt/[a-z]/* || -z $glide ]]; then exec docker "$@"; fi
+for a in "$@"; do
+    if [[ $a == .. || $a == ../* || $a == /mnt/* ]]; then
+        echo "gdocker: $a is outside this folder, so plain docker does it" >&2
+        exec docker "$@"
+    fi
+done
+all=; [[ $1 == compose ]] && all=all
+base=${XDG_CACHE_HOME:-$HOME/.cache}/gdocker/$(printf %s "$PWD$all" | sha1sum | cut -c1-12)
+name=$(basename "$PWD")
+mkdir -p "$base/$name"; chmod 700 "$base"
+exec 9>"$base/lock"; flock 9
+# Links the name in the stream to the folder with the right name; compose calls the project by it.
+ln -sfn "$name" "$base/files"
+touch "$base/list"
+"$glide" --pack "$(wslpath -w "$PWD")" $all <"$base/list" | tar -x --no-same-owner --keep-directory-symlink --recursive-unlink -C "$base" -f -
+# Something may be a file now that was a folder; those errors do not matter.
+(
+    cd "$base/$name"
+    { grep -zv '/$' "$base/deleted" || true; } | xargs -0r rm -f -- 2>/dev/null || true
+    { grep -z '/$' "$base/deleted" || true; } | xargs -0r rmdir -- 2>/dev/null || true
+)
+flock -u 9
+cd "$base/$name"
+exec docker "$@"
