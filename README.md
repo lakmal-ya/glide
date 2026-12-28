@@ -14,6 +14,10 @@ glide --install     copies it to your programs and starts it with Windows
 glide --uninstall   undoes that
 ```
 
+`build.ps1` also makes `dist\Glide-Setup.exe`, one file for another computer: opened, it asks, installs for this user
+without an administrator, and puts `gdocker` into the default Linux if that has Docker. Glide is then under *Installed
+apps* and can be removed there. The file is not signed, so Windows warns about it when it was downloaded. `src/setup.rs`
+
 Build with `.\build.ps1`; the program is `target\release\glide.exe`.
 
 ## What it does

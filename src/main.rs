@@ -19,6 +19,7 @@ mod nap;
 mod net;
 mod pack;
 mod query;
+mod setup;
 mod slides;
 mod spring;
 mod sys;
@@ -33,10 +34,8 @@ mod widgets;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Console::*;
-use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::WindowsAndMessaging::*;
 
 const HELP: &str = "
 glide               replace the Windows taskbar
@@ -48,77 +47,7 @@ glide --restore     bring the Windows taskbar back, whatever happened
 glide --install     copy to your programs and start with Windows
 glide --uninstall   undo that (settings in %LOCALAPPDATA%\\Glide are kept)
 ";
-const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-
-fn home() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Programs").join("Glide").join("glide.exe")
-}
-
-/// Ask the running copy to end and wait until it has.
-fn quit() -> bool {
-    for _ in 0..50 {
-        unsafe {
-            let Ok(h) = FindWindowW(app::CLASS, None) else { return true };
-            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    false
-}
-
-/// Start with Windows: the copy that runs now.
-pub fn login() -> bool {
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, w!("Glide"), RRF_RT_REG_SZ, None, None, None) }.is_ok()
-}
-
-pub fn set_login(on: bool) {
-    if !on {
-        unsafe {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("Glide"));
-        }
-    } else if let Ok(exe) = std::env::current_exe() {
-        let _ = start_with_windows(&exe);
-    }
-}
-
-fn start_with_windows(exe: &std::path::Path) -> Result<()> {
-    let line: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain([0]).collect();
-    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN, w!("Glide"), REG_SZ.0, Some(line.as_ptr() as _), line.len() as u32 * 2) }.ok()
-}
-
-fn install() -> std::result::Result<String, String> {
-    if !quit() {
-        return Err("The running copy does not end.".into());
-    }
-    let (from, to) = (std::env::current_exe().map_err(|e| e.to_string())?, home());
-    if from != to {
-        // Open terminals run from the old file. It cannot be overwritten then, but renamed.
-        let old = to.with_extension("old.exe");
-        let _ = std::fs::remove_file(&old);
-        let _ = std::fs::rename(&to, &old);
-        std::fs::create_dir_all(to.parent().unwrap()).and_then(|_| std::fs::copy(&from, &to)).map_err(|e| format!("Could not copy to {}: {e}", to.display()))?;
-    }
-    start_with_windows(&to).map_err(|e| e.to_string())?;
-    std::process::Command::new(&to).spawn().map_err(|e| e.to_string())?;
-    Ok(format!("Installed: {}", to.display()))
-}
-
-fn uninstall() -> std::result::Result<String, String> {
-    if !quit() {
-        return Err("The running copy does not end.".into());
-    }
-    taskbar::restore();
-    touch::restore(true);
-    watch::unblock_all();
-    unsafe {
-        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("Glide"));
-    }
-    match std::fs::remove_file(home()) {
-        Ok(()) => Ok("Removed.".into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("Removed.".into()),
-        Err(_) => Ok(format!("It no longer starts with Windows. Delete {} yourself.", home().display())),
-    }
-}
+pub use setup::{login, set_login};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -128,6 +57,7 @@ fn main() {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
     let replace = match (arg(0), arg(1)) {
+        (None, _) if setup::is_setup() => return setup::run(),
         (None, _) => true,
         (Some("--try"), _) => false,
         (Some("--terminal"), Some("--wait")) => return term::main(true),
@@ -143,13 +73,14 @@ fn main() {
         (Some("--files"), path) => return files::main(path),
         (Some("--guard"), Some(pid)) => return pid.parse().map(taskbar::guard).unwrap_or(()),
         (Some("--spawn-guard"), Some(pid)) => std::process::exit(!taskbar::spawn_guard(pid) as i32),
-        (Some("--quit"), _) => std::process::exit(!quit() as i32),
+        (Some("--quit"), _) => std::process::exit(!setup::quit() as i32),
         (Some("--restore"), _) => {
-            quit();
+            setup::quit();
             let (a, b) = (touch::restore(true), taskbar::restore());
             std::process::exit(!(a && b) as i32)
         }
-        (Some(c @ ("--install" | "--uninstall")), _) => match if c == "--install" { install() } else { uninstall() } {
+        (Some("--uninstall"), Some("window")) => return setup::show(setup::uninstall()),
+        (Some(c @ ("--install" | "--uninstall")), _) => match if c == "--install" { setup::install() } else { setup::uninstall() } {
             Ok(s) => return println!("{s}"),
             Err(e) => {
                 eprintln!("{e}");
