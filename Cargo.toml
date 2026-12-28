@@ -2,6 +2,8 @@
 name = "glide"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/lakmal-ya/glide"
 description = "A menu bar, dock, widgets, file window and terminal for Windows 11 laptops"
 
 [dependencies]

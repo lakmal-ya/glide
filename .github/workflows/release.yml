@@ -1,0 +1,33 @@
+# A tag such as v0.1.0 makes a release with the setup file.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  RUSTFLAGS: -C target-feature=+crt-static
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag has to be the version in Cargo.toml
+        run: |
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "Cargo.toml says $version, the tag says $env:GITHUB_REF_NAME" }
+      - name: Test and build
+        run: ./build.ps1
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $sum = (Get-FileHash dist/Glide-Setup.exe -Algorithm SHA256).Hash.ToLower()
+          "$sum  Glide-Setup.exe" | Set-Content dist/Glide-Setup.exe.sha256 -Encoding ascii
+          gh release create $env:GITHUB_REF_NAME dist/Glide-Setup.exe dist/Glide-Setup.exe.sha256 --verify-tag --generate-notes --title "Glide $env:GITHUB_REF_NAME"
+          if ($LASTEXITCODE -ne 0) { exit 1 }

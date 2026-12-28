@@ -1,7 +1,23 @@
 # Glide
 
-A menu bar, a dock, desktop widgets, a file window and a terminal for Windows 11 laptops, in the manner of macOS, in Rust. Inspired by
-[Smooth](https://github.com/fursonek/smooth); the code is its own.
+A menu bar, a dock, desktop widgets, a file window and a terminal for Windows 11, in the manner of macOS. Written in Rust,
+one file of about 6 MB, about 35 MB of memory. Inspired by [Smooth](https://github.com/fursonek/smooth); the code is its own.
+
+## Install
+
+1. Download `Glide-Setup.exe` from the [latest release](https://github.com/lakmal-ya/glide/releases/latest).
+2. Open it. The file is not signed, so Windows may warn: *More info*, then *Run anyway*. Each release has a SHA-256 sum.
+3. It installs for you only, without an administrator, and starts with Windows.
+
+To remove it: Windows settings, *Installed apps*, Glide. The taskbar comes back.
+
+**An early version.** So far it was used on one laptop with one screen (Windows 11 Pro, 1920 x 1080). It hides the Windows
+taskbar while it runs; if that should ever stay away, `glide --restore` brings it back. Reports from other computers are
+welcome under [Issues](https://github.com/lakmal-ya/glide/issues).
+
+## Commands
+
+The installed program is `%LOCALAPPDATA%\Programs\Glide\glide.exe`.
 
 ```
 glide --try         beside the Windows taskbar; takes no keys. The menu bar still gets its strip at the top
@@ -14,11 +30,11 @@ glide --install     copies it to your programs and starts it with Windows
 glide --uninstall   undoes that
 ```
 
-`build.ps1` also makes `dist\Glide-Setup.exe`, one file for another computer: opened, it asks, installs for this user
-without an administrator, and puts `gdocker` into the default Linux if that has Docker. Glide is then under *Installed
-apps* and can be removed there. The file is not signed, so Windows warns about it when it was downloaded. `src/setup.rs`
+## Build
 
-Build with `.\build.ps1`; the program is `target\release\glide.exe`.
+With [Rust](https://rustup.rs) on Windows 11: `.\build.ps1` runs the tests and makes `dist\Glide-Setup.exe`. It is the same
+file as `glide.exe`; by its name it knows that it is the setup (`src/setup.rs`). GitHub builds each change, and a tag such as
+`v0.1.0` makes a release.
 
 ## What it does
 
@@ -226,3 +242,9 @@ Nothing is injected, no system file is touched, no administrator rights are need
 - No Alt+Tab, clipboard list, window previews, notifications or weather; Windows keeps those jobs.
 - No names for screen readers yet.
 - While a program running as administrator is in front, Windows keeps the keys from Glide.
+
+## Licence
+
+[MIT](LICENSE). The program contains the crates named in `Cargo.toml` (MIT or Apache-2.0) and the country list described
+under Network Monitor (CC BY 4.0). Glide has nothing to do with Apple, Microsoft or Anthropic; macOS, Windows and Claude are
+their trademarks.
