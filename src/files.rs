@@ -253,7 +253,7 @@ fn places() -> Vec<Place> {
         }
         Ok(out)
     };
-    let mut pinned = pinned().unwrap_or_default();
+    let mut pinned = if crate::demo::on() { vec![] } else { pinned().unwrap_or_default() };
     if pinned.is_empty() {
         for id in [FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures] {
             if let Ok(i) = unsafe { SHGetKnownFolderItem::<IShellItem>(&id, KF_FLAG_DEFAULT, None) } {
@@ -276,7 +276,7 @@ fn places() -> Vec<Place> {
         add("OneDrive".into(), p.to_string_lossy().into_owned(), 0xE753, group.take());
     }
     let disks = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
-    for d in (0..26).filter(|d| disks >> d & 1 == 1) {
+    for d in (0..26).filter(|d| disks >> d & 1 == 1 && (*d == 2 || !crate::demo::on())) {
         let path = format!("{}:\\", (b'A' + d) as char);
         // A name costs nothing for a disk that is there; an empty drive has none.
         if let Some(n) = item(&path).ok().and_then(|i| name(&i, SIGDN_NORMALDISPLAY)) {

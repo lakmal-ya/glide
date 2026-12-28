@@ -5,6 +5,7 @@ mod app;
 mod apps;
 mod audio;
 mod config;
+mod demo;
 mod dock;
 mod expose;
 mod files;

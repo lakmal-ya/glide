@@ -3,6 +3,16 @@
 A menu bar, a dock, desktop widgets, a file window and a terminal for Windows 11, in the manner of macOS. Written in Rust,
 one file of about 6 MB, about 35 MB of memory. Inspired by [Smooth](https://github.com/fursonek/smooth); the code is its own.
 
+![The dock grows under the pointer, the panel behind the clock opens, then the network monitor with its map, devices and alerts](docs/glide.gif)
+
+| | |
+|---|---|
+| ![The terminal with zsh](docs/terminal.png) | ![The file window](docs/files.png) |
+| ![Network monitor: which program used how much](docs/network.png) | ![The countries your computer talks to](docs/map.png) |
+| ![All apps, with search](docs/apps.png) | ![Settings](docs/settings.png) |
+
+Names, traffic and costs in the pictures are invented. [The whole desktop](docs/desktop.png) in full size.
+
 ## Install
 
 1. Download `Glide-Setup.exe` from the [latest release](https://github.com/lakmal-ya/glide/releases/latest).
@@ -35,6 +45,8 @@ glide --uninstall   undoes that
 With [Rust](https://rustup.rs) on Windows 11: `.\build.ps1` runs the tests and makes `dist\Glide-Setup.exe`. It is the same
 file as `glide.exe`; by its name it knows that it is the setup (`src/setup.rs`). GitHub builds each change, and a tag such as
 `v0.1.0` makes a release.
+
+The pictures above: `tools\pictures.ps1` takes them with invented data (`src/demo.rs`), `tools/film.py` makes the film.
 
 ## What it does
 

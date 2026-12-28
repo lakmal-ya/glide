@@ -82,6 +82,9 @@ const PRETEND: u32 = WM_APP + 2;
 
 /// From any thread.
 pub fn post(m: Msg) {
+    if crate::demo::stops(&m) {
+        return;
+    }
     if let Some(tx) = INBOX.get().and_then(|t| t.lock().ok()) {
         let _ = tx.send(m);
     }
@@ -778,6 +781,10 @@ impl App {
                 apps: apps::start(),
                 light: sys::brightness_thread(),
             };
+            if crate::demo::on() {
+                crate::demo::fill(&mut app.st);
+                app.st.traffic.points = (0..crate::traffic::POINTS - 40).map(crate::demo::point).collect();
+            }
             app.st.load.read();
             app.read_theme();
             let _ = app.apps.send(Job::List);
@@ -1059,6 +1066,9 @@ impl App {
     /// Menu bar and dock make way for a window that reaches their edge, and come back when the
     /// pointer waits there (the dock has a sensitive line of its own).
     fn look_at_edges(&mut self) {
+        if crate::demo::on() {
+            return;
+        }
         let was = (self.lean, self.bar_up);
         let mut at = POINT::default();
         unsafe {
@@ -1396,6 +1406,9 @@ impl App {
             st.front = front.0 as isize;
         }
         st.wins = apps::open(&st.entries, &mut self.known);
+        if crate::demo::on() {
+            (st.wins, st.front) = (crate::demo::windows(&st.entries), 1);
+        }
         let mut old: HashMap<String, Group> = st.groups.drain(..).map(|g| (g.key.clone(), g)).collect();
         let mut order: Vec<String> = st.cfg.pins.clone();
         // Oldest first, so buttons do not jump around as windows come forward.
@@ -1446,6 +1459,11 @@ impl App {
 
     /// Out of the way of anything that fills the screen.
     fn reveal(&mut self) {
+        if crate::demo::on() {
+            self.covered = false;
+            self.board.iter().for_each(Board::raise);
+            return self.keep_bars_up();
+        }
         let full = unsafe {
             let f = GetForegroundWindow();
             let mut r = RECT::default();
@@ -1576,7 +1594,11 @@ impl App {
                 self.st.net = n;
                 self.state_changed();
             }
-            Msg::Apps(list) => {
+            Msg::Apps(mut list) => {
+                if crate::demo::on() {
+                    list = crate::demo::apps(list);
+                    self.st.cfg.pins = crate::demo::pins(&list);
+                }
                 self.st.entries = list;
                 self.known.clear();
                 if self.st.cfg.pins.is_empty() {
@@ -1661,7 +1683,15 @@ impl App {
         if self.st.panel == Some(Panel::Memory) {
             self.read_memory();
         }
-        self.st.traffic.sample();
+        if crate::demo::on() {
+            let t = &mut self.st.traffic.points;
+            t.push_back(crate::demo::point(self.ticks as usize));
+            if t.len() > crate::traffic::POINTS {
+                t.pop_front();
+            }
+        } else {
+            self.st.traffic.sample();
+        }
         self.dirty[MENU] |= self.st.cfg.show_network && !self.hidden;
         self.dirty[PANEL] |= matches!(self.st.panel, Some(Panel::Activity | Panel::Network));
         self.keep_terminal();
@@ -1720,6 +1750,8 @@ impl App {
     fn event(&mut self, e: Ev) {
         match e {
             Ev::Move(x, y) => self.moved(x, y),
+            // The pictures move a pointer that is not there.
+            Ev::Leave if crate::demo::on() => {}
             Ev::Leave => {
                 self.mouse = None;
                 self.point(None);
@@ -2178,6 +2210,7 @@ impl App {
         }
         self.st.menus_of = of;
         self.st.menus = match known {
+            true if crate::demo::on() => menus::of(hwnd(front), "", "GlideFiles"),
             true => {
                 let exe = apps::program(hwnd(front)).rsplit('\\').next().unwrap_or("").to_lowercase();
                 menus::of(hwnd(front), &exe, &class_of(hwnd(front)))
