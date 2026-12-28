@@ -147,6 +147,23 @@ copy of the project on the Linux disk: Windows reads its own files and sends wha
 Windows to Linux; other commands go straight to `docker`. Needs `docker-buildx`; `compose build` also needs `docker-compose-v2`
 and has not been tried yet.
 
+## Light Linux
+
+`linux\light.ps1` copies the Linux of WSL to `GlideLight`, which runs as WSL 1: no virtual machine, so no memory set aside
+for one. Then the settings have the switch *Light Linux* under Terminal. Measured on one laptop, 28 December 2026:
+
+| | Ubuntu (WSL 2) | GlideLight (WSL 1) |
+|---|---|---|
+| Memory | about 1.3 to 2.2 GB for the virtual machine | about 2 to 3 MB for each shell |
+| `git status` on the Windows disk, second time | 227 ms | 34 ms |
+| List all files of a project on the Windows disk | 401 ms | 31 ms |
+| Start 200 small programs | 89 ms | 1043 ms |
+| 1000 small files on its own disk | 11 ms | 248 ms |
+
+Docker does not run in it, and systemd is off. It has a home folder of its own; keys and passwords are not copied. Glide
+writes the name servers of the present network to `%LOCALAPPDATA%\Glide\resolv.conf`, which it reads.
+`wsl --unregister GlideLight` removes it with everything in it.
+
 ## The terminal
 
 A window like Terminal on a Mac: tabs, profiles, 10,000 lines of history. It starts the default Linux of WSL, or

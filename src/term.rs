@@ -263,10 +263,46 @@ struct Session {
     title: String,
 }
 
+/// The one without a virtual machine: `linux/light.ps1` makes it.
+pub const LIGHT_LINUX: &str = "wsl.exe -d GlideLight --cd ~";
+
+pub fn has_light() -> bool {
+    std::path::Path::new(&std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("GlideLight\\rootfs").is_dir()
+}
+
+/// A program and what follows it; what has spaces is in quotes. A path to a file needs none.
+fn parts(line: &str) -> Vec<String> {
+    if std::path::Path::new(line).is_file() {
+        return vec![line.into()];
+    }
+    let (mut out, mut inside, mut open) = (vec![], false, false);
+    for c in line.chars() {
+        match c {
+            '"' => {
+                inside = !inside;
+                if !open {
+                    out.push(String::new());
+                    open = true;
+                }
+            }
+            ' ' if !inside => open = false,
+            c => {
+                if !open {
+                    out.push(String::new());
+                    open = true;
+                }
+                out.last_mut().unwrap().push(c);
+            }
+        }
+    }
+    out
+}
+
 fn shell(cfg: &Config) -> tty::Shell {
     let own = cfg.terminal_shell.trim();
     if !own.is_empty() {
-        return tty::Shell::new(own.into(), vec![]);
+        let mut all = parts(own).into_iter();
+        return tty::Shell::new(all.next().unwrap_or_default(), all.collect());
     }
     let mut n = 0u32;
     let linux = unsafe {
@@ -1400,6 +1436,12 @@ mod tests {
         assert_eq!(address(s, 10).as_deref(), Some("https://a.b/c?d=1"));
         assert_eq!(address("go http://x.y, now", 6).as_deref(), Some("http://x.y"));
         assert!(address(s, 0).is_none() && address(s, 4).is_none() && address(s, 99).is_none());
+    }
+    #[test]
+    fn a_shell_with_words_behind_it() {
+        assert_eq!(parts("wsl.exe -d GlideLight --cd ~"), ["wsl.exe", "-d", "GlideLight", "--cd", "~"]);
+        assert_eq!(parts(r#""C:\No Such\a.exe"  -c "x y" """#), [r"C:\No Such\a.exe", "-c", "x y", ""]);
+        assert_eq!(parts(r"C:\Windows\System32\cmd.exe").len(), 1);
     }
     #[test]
     fn the_256_colours() {

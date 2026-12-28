@@ -90,6 +90,8 @@ pub enum Opt {
     Lights,
     Nap,
     Ready,
+    /// The terminal opens the light Linux.
+    Light,
     Load,
     Net,
     /// Short messages about the network.
@@ -931,7 +933,7 @@ impl Ui<'_, '_> {
             }
         }
         self.toggle(g.y + 4.0 + OPTION, g, "Dark mode", s.dark, Act::Dark);
-        let g = self.group(x, g.bottom() + 10.0, 126.0 + OPTION, "Terminal");
+        let g = self.group(x, g.bottom() + 10.0, 126.0 + OPTION * if s.light { 2.0 } else { 1.0 }, "Terminal");
         for (i, p) in crate::term::PROFILES.iter().enumerate() {
             let (w, h) = ((g.w - 28.0 - 16.0) / 3.0, 36.0);
             let r = rect(g.x + 14.0 + (w + 8.0) * (i % 3) as f32, g.y + 10.0 + (h + 6.0) * (i / 3) as f32, w, h);
@@ -947,6 +949,9 @@ impl Ui<'_, '_> {
         self.round(0xE738, rect(g.right() - 106.0, y, 28.0, 28.0), 10.0, set(Opt::Font(-1)));
         self.round(0xE710, rect(g.right() - 48.0, y, 28.0, 28.0), 10.0, set(Opt::Font(1)));
         self.toggle(y + 30.0, g, "Keep one ready, to open at once", c.terminal_ready, set(Opt::Ready));
+        if s.light {
+            self.toggle(y + 30.0 + OPTION, g, "Light Linux, without a virtual machine", c.terminal_shell == crate::term::LIGHT_LINUX, set(Opt::Light));
+        }
         let g = self.group(x, g.bottom() + 10.0, OPTION * 4.0 + 8.0, "General");
         let y = g.y + 4.0;
         self.toggle(y, g, "Start with Windows", s.login, set(Opt::Login));
@@ -1602,7 +1607,7 @@ pub fn panel_size(s: &State) -> Option<(f32, f32)> {
             (w.clamp(190.0, 460.0), 12.0 + all.iter().map(|l| if l.is_some() { LINE } else { 9.0 }).sum::<f32>())
         }
         (Some(Panel::Quick), _) => (372.0, PAD + 62.0 * 3.0 + 6.0 + ROW * 2.0 + 8.0 + 48.0 + 32.0 + 12.0),
-        (Some(Panel::Settings), _) => (2.0 * COLUMN + 3.0 * PAD, 486.0 + 2.0 * OPTION),
+        (Some(Panel::Settings), _) => (2.0 * COLUMN + 3.0 * PAD, 486.0 + if s.light { 3.0 } else { 2.0 } * OPTION),
         (Some(Panel::Activity), _) => (2.0 * COLUMN + 3.0 * PAD, 12.0 + 24.0 + ACTIVITY + PAD),
         (Some(Panel::Network), _) => (2.0 * COLUMN + 3.0 * PAD, NETWORK),
         (Some(Panel::Memory), _) => (2.0 * COLUMN + 3.0 * PAD, 12.0 + 24.0 + 62.0 + LINE * (crate::memory::SHOWN + IDLE) as f32 + 10.0 + 10.0 + 24.0 + 8.0 + PAD),

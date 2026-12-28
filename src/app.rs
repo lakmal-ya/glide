@@ -331,6 +331,8 @@ pub struct State {
     pub owners: Vec<(String, String)>,
     /// Starts with Windows.
     pub login: bool,
+    /// There is a light Linux to choose.
+    pub light: bool,
     pub date: String,
     pub today: (i32, i32, i32),
     pub month: (i32, i32),
@@ -703,6 +705,7 @@ impl App {
                 menus_of: 0,
                 owners: vec![],
                 login: crate::login(),
+                light: crate::term::has_light(),
                 date: local_time(true),
                 today: day,
                 month: (day.0, day.1),
@@ -2376,6 +2379,7 @@ impl App {
             Opt::Lights => c.lights ^= true,
             Opt::Nap => c.nap ^= true,
             Opt::Ready => c.terminal_ready ^= true,
+            Opt::Light => c.terminal_shell = if c.terminal_shell == crate::term::LIGHT_LINUX { String::new() } else { crate::term::LIGHT_LINUX.into() },
             Opt::Load => c.show_load ^= true,
             Opt::Net => c.show_network ^= true,
             Opt::Tell => c.tell_network ^= true,
@@ -2409,7 +2413,7 @@ impl App {
             Opt::Lights => self.set_lights(),
             Opt::Nap => nap::set(self.replace && self.st.cfg.nap),
             // One made with other settings is of no use.
-            Opt::Ready | Opt::Profile(_) | Opt::Font(_) => {
+            Opt::Ready | Opt::Light | Opt::Profile(_) | Opt::Font(_) => {
                 crate::term::dismiss();
                 self.ready = None;
                 self.ready_from = Instant::now() + Duration::from_secs(4);
@@ -2550,6 +2554,7 @@ impl App {
             }
             Act::Settings => {
                 self.st.login = crate::login();
+                self.st.light = crate::term::has_light();
                 self.toggle(Panel::Settings);
             }
             Act::Activity => {

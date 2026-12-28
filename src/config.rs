@@ -59,7 +59,8 @@ pub struct Config {
     pub terminal_font: f32,
     /// One is started ahead of time and waits, so it opens at once. Linux stays awake for it.
     pub terminal_ready: bool,
-    /// What it runs. Empty: Linux if there is one, PowerShell otherwise.
+    /// What it runs. Empty: Linux if there is one, PowerShell otherwise. Or a line such as
+    /// `wsl.exe -d GlideLight --cd ~`.
     pub terminal_shell: String,
     /// How often each app was opened from Start.
     pub uses: BTreeMap<String, u32>,
