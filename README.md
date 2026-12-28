@@ -258,7 +258,8 @@ Nothing is injected, no system file is touched, no administrator rights are need
 
 ## Code signing policy
 
-Releases are not signed yet. Who may sign, what is signed and the privacy policy: [SIGNING.md](SIGNING.md).
+Releases are not signed yet. We are applying for free code signing provided by [SignPath.io](https://about.signpath.io/),
+certificate by [SignPath Foundation](https://signpath.org/). Who may sign, what is signed and the privacy policy: [SIGNING.md](SIGNING.md).
 
 ## Licence
 
