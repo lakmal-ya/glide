@@ -20,6 +20,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test and build
         run: ./build.ps1
+      - name: The file says its name and version
+        run: |
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
+          $v = (Get-Item dist/Glide-Setup.exe).VersionInfo
+          if ($v.ProductName -ne 'Glide' -or $v.ProductVersion -ne $version) { throw "It says '$($v.ProductName)' '$($v.ProductVersion)'" }
       - uses: actions/upload-artifact@v4
         with:
           name: Glide-Setup

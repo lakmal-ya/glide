@@ -17,6 +17,7 @@ Names, traffic and costs in the pictures are invented. [The whole desktop](docs/
 
 1. Download `Glide-Setup.exe` from the [latest release](https://github.com/lakmal-ya/glide/releases/latest).
 2. Open it. The file is not signed, so Windows may warn: *More info*, then *Run anyway*. Each release has a SHA-256 sum.
+   See the [code signing policy](SIGNING.md).
 3. It installs for you only, without an administrator, and starts with Windows.
 
 To remove it: Windows settings, *Installed apps*, Glide. The taskbar comes back.
@@ -254,6 +255,10 @@ Nothing is injected, no system file is touched, no administrator rights are need
 - No Alt+Tab, clipboard list, window previews, notifications or weather; Windows keeps those jobs.
 - No names for screen readers yet.
 - While a program running as administrator is in front, Windows keeps the keys from Glide.
+
+## Code signing policy
+
+Releases are not signed yet. Who may sign, what is signed and the privacy policy: [SIGNING.md](SIGNING.md).
 
 ## Licence
 

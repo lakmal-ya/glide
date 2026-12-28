@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 env:
   RUSTFLAGS: -C target-feature=+crt-static
@@ -14,7 +15,7 @@ env:
 jobs:
   release:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: The tag has to be the version in Cargo.toml
@@ -23,11 +24,37 @@ jobs:
           if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "Cargo.toml says $version, the tag says $env:GITHUB_REF_NAME" }
       - name: Test and build
         run: ./build.ps1
+      # Off until SignPath has accepted the project: then the variable and the secret are set on GitHub.
+      - name: Hand over for signing
+        id: unsigned
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned
+          path: dist/Glide-Setup.exe
+          if-no-files-found: error
+      - name: Sign, after the approval on SignPath
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: glide
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed
+      - name: Only a valid signature goes out
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        run: |
+          $s = Get-AuthenticodeSignature signed/Glide-Setup.exe
+          if ($s.Status -ne 'Valid') { throw "The signature is $($s.Status)" }
+          Copy-Item signed/Glide-Setup.exe dist/Glide-Setup.exe -Force
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $sum = (Get-FileHash dist/Glide-Setup.exe -Algorithm SHA256).Hash.ToLower()
           "$sum  Glide-Setup.exe" | Set-Content dist/Glide-Setup.exe.sha256 -Encoding ascii
-          gh release create $env:GITHUB_REF_NAME dist/Glide-Setup.exe dist/Glide-Setup.exe.sha256 --verify-tag --generate-notes --title "Glide $env:GITHUB_REF_NAME"
+          gh release create $env:GITHUB_REF_NAME dist/Glide-Setup.exe dist/Glide-Setup.exe.sha256 --verify-tag --generate-notes --notes "[Code signing policy](https://github.com/$env:GITHUB_REPOSITORY/blob/main/SIGNING.md)" --title "Glide $env:GITHUB_REF_NAME"
           if ($LASTEXITCODE -ne 0) { exit 1 }
