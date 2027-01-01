@@ -18,7 +18,7 @@ pub fn on() -> bool {
 
 /// What is true on this computer stays out.
 pub fn stops(m: &Msg) -> bool {
-    on() && matches!(m, Msg::Media(_) | Msg::Mute(_) | Msg::Net(_) | Msg::Ai(_) | Msg::Watch(_) | Msg::Alert(..) | Msg::Say(_) | Msg::Bin(_))
+    on() && matches!(m, Msg::Media(..) | Msg::Mute(..) | Msg::Net(_) | Msg::Ai(_) | Msg::Watch(_) | Msg::Alert(..) | Msg::Say(_) | Msg::Bin(_))
 }
 
 pub fn apps(all: Vec<Entry>) -> Vec<Entry> {
@@ -41,7 +41,7 @@ pub fn point(i: usize) -> (f32, f32) {
 pub fn fill(s: &mut State) {
     let now = crate::ai::now();
     s.net = crate::net::Net { name: "Home".into(), wired: false, bars: 4, internet: true, wifi: Some(true), bluetooth: Some(true) };
-    s.media = Some(Media { title: "Morning Light".into(), artist: "The Examples".into(), playing: true, can: [true; 3], at: Duration::from_secs(83), length: Duration::from_secs(214), read: Instant::now(), cover: None });
+    s.media = Some(Media { nr: 1, app: String::new(), title: "Morning Light".into(), artist: "The Examples".into(), playing: true, can: [true; 3], at: Duration::from_secs(83), length: Duration::from_secs(214), read: Instant::now(), cover: None });
     let sum = |fresh: u64, cached: u64, cost: f64| Sum { fresh, cached, cost };
     s.ai = Some(Box::new(Ai {
         graph: (0..24).map(|i| if (3..9).contains(&i) { 0.0 } else { point(i * 3).0 / 1e6 }).collect(),
@@ -75,4 +75,9 @@ pub fn fill(s: &mut State) {
         events: vec![event(1_500, "New on “Home”: Printer (192.0.2.31)", false), event(20_000, "Music Player is online for the first time", false), event(95_000, "“Cafe” has another router than before. If nobody changed it, be careful", true)],
         closed: false,
     });
+}
+
+/// For trying things out with a pointer that is only pretended: it does not leave.
+pub fn still() -> bool {
+    std::env::var_os("GLIDE_HOME").is_some() && std::env::var_os("GLIDE_STILL").is_some()
 }

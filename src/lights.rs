@@ -41,6 +41,15 @@ enum Kind {
     Own,
     /// The same, but it leaves as much room as on a Mac.
     Room,
+    /// A tab begins right there. The buttons take the place of its icon, its name stays.
+    Tab,
+}
+
+impl Kind {
+    /// Glide writes the title again, beside the buttons.
+    fn titled(self) -> bool {
+        matches!(self, Kind::Plain | Kind::After)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -58,7 +67,7 @@ struct Geo {
 fn dots(kind: Kind) -> ([f32; 3], f32) {
     match kind {
         Kind::Own => ([4.5, 17.5, 30.5], 4.5),
-        Kind::Room => ([12.0, 32.0, 52.0], 6.0),
+        Kind::Tab => ([5.0, 16.0, 27.0], 4.5),
         _ => ([12.0, 32.0, 52.0], 6.0),
     }
 }
@@ -69,6 +78,7 @@ fn start(kind: Kind) -> f32 {
         Kind::After => 44.0,
         Kind::Own => 4.0,
         Kind::Room => 2.0,
+        Kind::Tab => 10.0,
     }
 }
 fn button(kind: Kind, x: f32) -> Option<usize> {
@@ -318,7 +328,9 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                         _ if IsZoomed(i.target).as_bool() => SC_RESTORE,
                         _ => SC_MAXIMIZE,
                     };
-                    let _ = PostMessageW(Some(i.target), WM_SYSCOMMAND, WPARAM(what as usize), LPARAM(0));
+                    if what != SC_MINIMIZE || !crate::genie::ask(i.target) {
+                        let _ = PostMessageW(Some(i.target), WM_SYSCOMMAND, WPARAM(what as usize), LPARAM(0));
+                    }
                 }
             }
         }),
@@ -360,6 +372,29 @@ fn style(h: HWND) -> WINDOW_STYLE {
 }
 
 /// Finds the buttons of a window by asking it what is where.
+/// `icon`: Windows says there is an icon. `room`: from the left edge to the old buttons.
+/// `free`: is this place, from the left edge, nothing but title bar?
+fn kind_of(class: &str, icon: bool, room: f32, free: impl Fn(f32) -> bool) -> Kind {
+    if !icon && class == "CASCADIA_HOSTING_WINDOW_CLASS" {
+        // The terminal of Windows says that all of it is bar, also where its first tab is.
+        Kind::Tab
+    } else if icon && [40.0, 60.0, 90.0].into_iter().filter(|x| *x < room).all(&free) {
+        Kind::Plain
+    } else if !icon && [16.0, 30.0, 45.0, 60.0, 74.0].into_iter().all(free) {
+        Kind::Room
+    } else {
+        Kind::Own
+    }
+}
+/// The tabs of that terminal are at the top edge when it fills the screen.
+fn tab_middle(zoomed: bool) -> f32 {
+    if zoomed {
+        16.0
+    } else {
+        25.0
+    }
+}
+
 fn measure(h: HWND) -> Option<Geo> {
     // Also tells whether it runs as administrator: that one could not be told to close.
     ask(h, WM_NULL, LPARAM(0))?;
@@ -400,7 +435,8 @@ fn measure(h: HWND) -> Option<Geo> {
     let mut name = [0u16; 64];
     let n = unsafe { GetClassNameW(h, &mut name) }.max(0) as usize;
     let (mut mid, mut tall) = (high / 2, high);
-    let kind = if String::from_utf16_lossy(&name[..n]) == "ApplicationFrameWindow" {
+    let class = String::from_utf16_lossy(&name[..n]);
+    let kind = if class == "ApplicationFrameWindow" {
         // With an arrow to go back the bar is higher, and the arrow lower than an icon would be.
         if low_ink(h, f, px(1.0))? {
             (mid, tall) = (px(24.0), px(46.0));
@@ -411,13 +447,12 @@ fn measure(h: HWND) -> Option<Geo> {
     } else {
         let icon = at(f.left + px(16.0), y)? == HTSYSMENU;
         let free = |x: f32| at(f.left + px(x), y).is_some_and(|a| a == HTCAPTION);
-        if icon && [40.0, 60.0, 90.0].into_iter().filter(|x| px(*x) < f.right - f.left - wide).all(free) {
-            Kind::Plain
-        } else if !icon && [16.0, 30.0, 45.0, 60.0, 74.0].into_iter().all(free) {
-            Kind::Room
-        } else {
-            Kind::Own
+        let kind = kind_of(&class, icon, (f.right - f.left - wide) as f32 / s, free);
+        if kind == Kind::Tab {
+            mid = px(tab_middle(unsafe { IsZoomed(h) }.as_bool()));
+            tall = mid + px(10.0);
         }
+        kind
     };
     Some(Geo { kind, wide, high, mid, tall })
 }
@@ -644,7 +679,7 @@ impl Item {
             let px = |v: f32| (v * s).round() as i32;
             // Beside what is covered, and above any letters.
             let l = match g.kind {
-                Kind::Own => (f.left + px(43.0), f.top + g.mid - px(8.0)),
+                Kind::Own | Kind::Tab => (f.left + px(43.0), f.top + g.mid - px(8.0)),
                 Kind::After => (f.left + px(start(g.kind) - 2.0), f.top + px(5.0)),
                 Kind::Room => (f.left + px(76.0), f.top + g.mid - px(8.0)),
                 Kind::Plain => (f.right - g.wide - px(4.0), f.top + px(6.0)),
@@ -716,7 +751,7 @@ impl Item {
     fn paint(&mut self, front: HWND) {
         let (Some(geo), Some(colors)) = (self.geo, self.colors) else { return };
         let s = scale(self.target);
-        let title = if matches!(geo.kind, Kind::Own | Kind::Room) { String::new() } else { title(self.target) };
+        let title = if geo.kind.titled() { title(self.target) } else { String::new() };
         let new = Painted { geo, colors, title, front: front == self.target, near: self.near, hover: self.hover, can: self.can(), round: !self.zoomed, scale: s };
         if self.painted.as_ref() == Some(&new) {
             return;
@@ -729,12 +764,17 @@ impl Item {
         let light = brightness(bg) > 0.5;
         let room = f.right - f.left - geo.wide - px(start(geo.kind) + 4.0);
         let mut p = Picture::new(1, 1);
-        let words = if matches!(geo.kind, Kind::Own | Kind::Room) { 0 } else { p.as_mut().map_or(0, |p| p.width(&new.title, s)) };
-        let wide = if matches!(geo.kind, Kind::Own | Kind::Room) { px(if geo.kind == Kind::Own { 38.0 } else { 70.0 }) } else { (px(72.0) + words + px(6.0)).min(room).max(px(66.0)) };
+        let words = if geo.kind.titled() { p.as_mut().map_or(0, |p| p.width(&new.title, s)) } else { 0 };
+        let wide = match geo.kind {
+            Kind::Own => px(38.0),
+            Kind::Room => px(70.0),
+            Kind::Tab => px(33.0),
+            _ => (px(72.0) + words + px(6.0)).min(room).max(px(66.0)),
+        };
         p = Picture::new(wide, geo.tall);
         if let Some(p) = &mut p {
             let mid = geo.mid as f32;
-            let half = if matches!(geo.kind, Kind::Own | Kind::Room) { 9.0 * s } else { mid - 2.0 * s };
+            let half = if geo.kind.titled() { mid - 2.0 * s } else { 9.0 * s };
             let ink = if light { 0x000000 } else { 0xffffff };
             if words > 0 {
                 p.text(&new.title, px(72.0), wide - px(2.0), geo.mid, bg, mix(bg, ink, if new.front { 0.9 } else { 0.45 }), s);
@@ -818,17 +858,17 @@ fn sign(i: usize, x: f32, y: f32, s: f32) -> f32 {
 }
 
 /// A small picture in memory, 0xAARRGGBB.
-struct Picture {
-    dc: HDC,
+pub struct Picture {
+    pub dc: HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
-    px: *mut u32,
-    w: i32,
-    h: i32,
+    pub px: *mut u32,
+    pub w: i32,
+    pub h: i32,
 }
 
 impl Picture {
-    fn new(w: i32, h: i32) -> Option<Picture> {
+    pub fn new(w: i32, h: i32) -> Option<Picture> {
         unsafe {
             let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
             let dc = CreateCompatibleDC(None);
@@ -915,12 +955,40 @@ mod tests {
     }
     #[test]
     fn each_button_has_its_place() {
-        for k in [Kind::Plain, Kind::Own, Kind::After, Kind::Room] {
+        for k in [Kind::Plain, Kind::Own, Kind::After, Kind::Room, Kind::Tab] {
             for (i, x) in dots(k).0.into_iter().enumerate() {
                 assert_eq!(button(k, x), Some(i));
             }
             assert_eq!(button(k, 100.0), None);
         }
+    }
+    /// 2026-12: the coloured buttons lay on the first tab of the terminal of Windows.
+    #[test]
+    fn what_kind_of_title_bar() {
+        let (terminal, other) = ("CASCADIA_HOSTING_WINDOW_CLASS", "Chrome_WidgetWin_1");
+        let (all, none) = (|_: f32| true, |_: f32| false);
+        assert_eq!(kind_of(terminal, false, 900.0, all), Kind::Tab);
+        // Set to show no tabs it has the title bar of Windows.
+        assert_eq!(kind_of(terminal, true, 900.0, all), Kind::Plain);
+        assert_eq!(kind_of(other, false, 900.0, all), Kind::Room);
+        assert_eq!(kind_of(other, true, 900.0, all), Kind::Plain);
+        assert_eq!(kind_of(other, false, 900.0, none), Kind::Own);
+        assert_eq!(kind_of(other, true, 900.0, none), Kind::Own);
+        // Something of its own where the buttons would go, or right behind the icon.
+        assert_eq!(kind_of(other, false, 900.0, |x| x != 60.0), Kind::Own);
+        assert_eq!(kind_of(other, true, 900.0, |x| x != 40.0), Kind::Own);
+        // A narrow window: what lies under its old buttons does not count.
+        assert_eq!(kind_of(other, true, 50.0, |x| x < 50.0), Kind::Plain);
+    }
+    #[test]
+    fn a_tab_keeps_its_name() {
+        // The name begins about 44 from the edge. Nothing is written over it.
+        let (at, r) = dots(Kind::Tab);
+        assert!(start(Kind::Tab) + at[2] + r <= 43.0);
+        assert!(!Kind::Tab.titled() && !Kind::Own.titled() && !Kind::Room.titled());
+        assert!(Kind::Plain.titled() && Kind::After.titled());
+        // Not cut off at the top.
+        assert!(tab_middle(true) - r > 0.0 && tab_middle(true) < tab_middle(false));
     }
     #[test]
     fn colours_mix() {

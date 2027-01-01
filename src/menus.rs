@@ -84,10 +84,22 @@ const FILES: &[&str] = &[
     "Go|Back=Alt+Left|Forward=Alt+Right|Enclosing Folder=Alt+Up",
 ];
 
+const TASKS: &[&str] = &[
+    "File|Close Window=Ctrl+W",
+    "View|Processes=Ctrl+1|History=Ctrl+2|Files in Use=Ctrl+3|Apps=Ctrl+4|-|Search=Ctrl+F",
+];
+
 const TERMINAL: &[&str] = &[
     "Shell|New Tab=Ctrl+Shift+T|New Window=Ctrl+Shift+N|-|Close Tab=Ctrl+Shift+W",
     "Edit|Copy=Ctrl+Shift+C|Paste=Ctrl+Shift+V|-|Clear=Alt+K",
     "View|Bigger=Ctrl+=|Smaller=Ctrl+-|Default Size=Ctrl+0|-|Next Tab=Ctrl+Tab",
+];
+
+/// Ctrl+C and Ctrl+Z would end or stop what runs in it.
+const WINDOWS_TERMINAL: &[&str] = &[
+    "Shell|New Tab=Ctrl+Shift+T|New Window=Ctrl+Shift+N|-|Close Tab=Ctrl+Shift+W|Close Window=Alt+F4",
+    "Edit|Copy=Ctrl+Shift+C|Paste=Ctrl+Shift+V|-|Select All=Ctrl+Shift+A|Find…=Ctrl+Shift+F",
+    "View|Bigger=Ctrl+=|Smaller=Ctrl+-|Default Size=Ctrl+0|-|Next Tab=Ctrl+Tab|Full Screen=F11",
 ];
 
 const OTHER: &[&str] = &["File|Close Window=Alt+F4", EDIT];
@@ -164,20 +176,26 @@ fn real(h: HWND) -> Vec<Menu> {
     read(m, 2).into_iter().flatten().filter(|l| !l.sub.is_empty()).enumerate().map(|(i, l)| Menu { name: l.name, lines: l.sub, real: i as isize + 1 }).collect()
 }
 
-/// `exe`: the file name of the program in small letters; `ours`: the window class.
+/// The menus of a program that has none Windows knows of.
+fn known(exe: &str, class: &str) -> &'static [&'static str] {
+    match exe {
+        _ if class == "GlideFiles" => FILES,
+        _ if class == "GlideTerminal" => TERMINAL,
+        _ if class == "GlideTasks" => TASKS,
+        "code.exe" | "code - insiders.exe" | "vscodium.exe" | "cursor.exe" | "windsurf.exe" => CODE,
+        "windowsterminal.exe" => WINDOWS_TERMINAL,
+        "firefox.exe" => FIREFOX,
+        "chrome.exe" | "msedge.exe" | "brave.exe" | "vivaldi.exe" => CHROME,
+        "explorer.exe" if class == "CabinetWClass" => EXPLORER,
+        _ => OTHER,
+    }
+}
+
+/// `exe`: the file name of the program in small letters; `class`: of its window.
 pub fn of(h: HWND, exe: &str, class: &str) -> Vec<Menu> {
     let mut all = real(h);
     if all.len() < 2 {
-        let t = match exe {
-            _ if class == "GlideFiles" => FILES,
-            _ if class == "GlideTerminal" => TERMINAL,
-            "code.exe" | "code - insiders.exe" | "vscodium.exe" | "cursor.exe" | "windsurf.exe" => CODE,
-            "firefox.exe" => FIREFOX,
-            "chrome.exe" | "msedge.exe" | "brave.exe" | "vivaldi.exe" => CHROME,
-            "explorer.exe" if class == "CabinetWClass" => EXPLORER,
-            _ => OTHER,
-        };
-        all = t.iter().map(|t| table(t)).collect();
+        all = known(exe, class).iter().map(|t| table(t)).collect();
     }
     all.truncate(12);
     if !all.iter().any(|m| m.name == "Window") {
@@ -253,6 +271,7 @@ pub fn run(h: isize, what: Do) {
     unsafe {
         match what {
             Do::Command(id) => drop(PostMessageW(Some(w), WM_COMMAND, WPARAM(id as usize), LPARAM(0))),
+            Do::System(SC_MINIMIZE) if crate::genie::ask(w) => {}
             Do::System(c) => drop(PostMessageW(Some(w), WM_SYSCOMMAND, WPARAM(c as usize), LPARAM(0))),
             Do::Keys(k) => {
                 let Some(all) = strokes(&k) else { return };
@@ -286,7 +305,7 @@ pub fn run(h: isize, what: Do) {
 mod tests {
     use super::*;
     fn all() -> Vec<Menu> {
-        [CODE, FIREFOX, CHROME, EXPLORER, FILES, TERMINAL, OTHER].iter().flat_map(|t| t.iter().map(|m| table(m))).collect()
+        [CODE, FIREFOX, CHROME, EXPLORER, FILES, TASKS, TERMINAL, WINDOWS_TERMINAL, OTHER].iter().flat_map(|t| t.iter().map(|m| table(m))).collect()
     }
     #[test]
     fn every_line_has_keys_that_type_nothing() {
@@ -298,6 +317,23 @@ mod tests {
                 let s = strokes(k).unwrap_or_else(|| panic!("{}: {k}", l.name));
                 assert!(s.iter().all(|s| s.iter().any(safe)), "{} would type something", l.name);
             }
+        }
+    }
+    /// 2026-12: Copy in the menu of the terminal sent Ctrl+C, which ends what runs in it.
+    #[test]
+    fn a_terminal_gets_no_key_that_ends_its_program() {
+        for t in [known("windowsterminal.exe", "CASCADIA_HOSTING_WINDOW_CLASS"), known("glide.exe", "GlideTerminal")] {
+            let lines: Vec<Line> = t.iter().flat_map(|m| table(m).lines).flatten().collect();
+            assert!(["Copy", "Paste"].iter().all(|n| lines.iter().any(|l| l.name == *n)));
+            for l in lines {
+                assert!(!["Ctrl+C", "Ctrl+Z", "Ctrl+D", "Ctrl+S", "Ctrl+X", "Ctrl+\\", "Ctrl+W", "Ctrl+A", "Ctrl+V"].contains(&l.keys.as_str()), "{}: {}", l.name, l.keys);
+            }
+        }
+    }
+    #[test]
+    fn each_program_gets_its_own_menus() {
+        for (exe, class, first) in [("code.exe", "", CODE), ("firefox.exe", "", FIREFOX), ("msedge.exe", "", CHROME), ("explorer.exe", "CabinetWClass", EXPLORER), ("explorer.exe", "Progman", OTHER), ("glide.exe", "GlideFiles", FILES), ("glide.exe", "GlideTasks", TASKS), ("game.exe", "", OTHER)] {
+            assert_eq!(known(exe, class), first, "{exe}");
         }
     }
     #[test]

@@ -26,6 +26,24 @@ pub struct Image {
     pub shape: Shape,
 }
 
+impl Image {
+    /// The colour it is remembered by, bright enough to stand on black.
+    pub fn glow(&self) -> [f32; 3] {
+        let (mut sum, mut all) = ([0.0f32; 3], 0.0f32);
+        for p in self.px.chunks_exact(4).step_by(7) {
+            let c = [p[2] as f32, p[1] as f32, p[0] as f32];
+            // Grey says little.
+            let (hi, lo) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+            let much = (hi - lo) * hi + 1.0;
+            (0..3).for_each(|i| sum[i] += c[i] * much);
+            all += much * 255.0;
+        }
+        let c = sum.map(|s| s / all.max(1.0));
+        let k = 0.95 / c[0].max(c[1]).max(c[2]).max(0.05);
+        c.map(|v| (v * k * 0.8 + 0.2).min(1.0))
+    }
+}
+
 /// How a picture sits on its rounded tile.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shape {
@@ -101,7 +119,7 @@ unsafe fn take(p: PWSTR) -> String {
     s
 }
 
-fn installed() -> Result<Vec<Entry>> {
+pub fn installed() -> Result<Vec<Entry>> {
     unsafe {
         let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
         let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
@@ -129,6 +147,7 @@ fn installed() -> Result<Vec<Entry>> {
         }
         out.push(Entry { name: "Terminal".into(), id: TERMINAL.into(), exe: String::new() });
         out.push(Entry { name: "Files".into(), id: FILES.into(), exe: String::new() });
+        out.push(Entry { name: crate::tasks::NAME.into(), id: TASKS.into(), exe: String::new() });
         out.sort_by_key(|e| e.name.to_lowercase());
         Ok(out)
     }
@@ -200,6 +219,8 @@ pub fn add_terminal(pins: &mut Vec<String>, added: &mut bool, all: &[Entry]) -> 
 
 /// Ours; see `files.rs`.
 pub const FILES: &str = crate::files::ID;
+/// Ours; see `tasks.rs`.
+pub const TASKS: &str = crate::tasks::ID;
 
 /// The same for the file window, which comes first.
 pub fn add_files(pins: &mut Vec<String>, added: &mut bool, all: &[Entry]) -> bool {
@@ -293,18 +314,33 @@ fn shell_item(key: &str) -> Result<IShellItem> {
     unsafe { SHCreateItemFromParsingName(&HSTRING::from(name), None) }
 }
 
-fn icon(key: &str) -> Option<Image> {
+pub fn icon(key: &str) -> Option<Image> {
     const S: i32 = 128;
     unsafe {
         let f: IShellItemImageFactory = shell_item(key).ok()?.cast().ok()?;
         let bmp = f.GetImage(SIZE { cx: S, cy: S }, SIIGBF_ICONONLY).ok()?;
-        let mut info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: S, biHeight: -S, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
-        let mut px = vec![0u8; (S * S * 4) as usize];
+        let i = pixels(bmp).filter(|i| (i.w, i.h) == (S as u32, S as u32))?;
+        fit(&i.px, S as usize)
+    }
+}
+
+/// What a bitmap of Windows shows; the bitmap is gone afterwards.
+pub fn pixels(bmp: HBITMAP) -> Option<Image> {
+    unsafe {
+        let mut b = BITMAP::default();
+        let known = GetObjectW(bmp.into(), size_of::<BITMAP>() as i32, Some(&mut b as *mut _ as _)) > 0;
+        let (w, h) = (b.bmWidth, b.bmHeight.abs());
+        if !known || w < 1 || h < 1 {
+            let _ = DeleteObject(bmp.into());
+            return None;
+        }
+        let mut info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        let mut px = vec![0u8; w as usize * h as usize * 4];
         let dc = GetDC(None);
-        let lines = GetDIBits(dc, bmp, 0, S as u32, Some(px.as_mut_ptr() as _), &mut info, DIB_RGB_COLORS);
+        let lines = GetDIBits(dc, bmp, 0, h as u32, Some(px.as_mut_ptr() as _), &mut info, DIB_RGB_COLORS);
         ReleaseDC(None, dc);
         let _ = DeleteObject(bmp.into());
-        if lines != S {
+        if lines != h {
             return None;
         }
         // Old icons come without transparency at all, and some are not premultiplied.
@@ -317,7 +353,7 @@ fn icon(key: &str) -> Option<Image> {
                 p[..3].iter_mut().for_each(|c| *c = (*c as u32 * a / 255) as u8);
             });
         }
-        fit(&px, S as usize)
+        Some(Image { w: w as u32, h: h as u32, px: Arc::new(px), shape: Shape::Full })
     }
 }
 
@@ -413,8 +449,16 @@ pub fn start() -> Sender<Job> {
                 Job::List => post(Msg::Apps(installed().unwrap_or_default())),
                 Job::Icon(key) => drop(icon_tx.send(key)),
                 Job::Open { key, admin } => {
-                    let own = [TERMINAL, FILES].contains(&key.as_str());
-                    let start = if key == FILES { "--files" } else { "--terminal --new" };
+                    if key == TASKS && !admin {
+                        crate::tasks::call();
+                        continue;
+                    }
+                    let own = [TASKS, TERMINAL, FILES].contains(&key.as_str());
+                    let start = match key.as_str() {
+                        FILES => "--files",
+                        TASKS => "--tasks",
+                        _ => "--terminal --new",
+                    };
                     if key == TERMINAL && !admin && crate::term::call() {
                         continue;
                     }

@@ -56,5 +56,5 @@ jobs:
         run: |
           $sum = (Get-FileHash dist/Glide-Setup.exe -Algorithm SHA256).Hash.ToLower()
           "$sum  Glide-Setup.exe" | Set-Content dist/Glide-Setup.exe.sha256 -Encoding ascii
-          gh release create $env:GITHUB_REF_NAME dist/Glide-Setup.exe dist/Glide-Setup.exe.sha256 --verify-tag --generate-notes --notes "[Code signing policy](https://github.com/$env:GITHUB_REPOSITORY/blob/main/SIGNING.md)" --title "Glide $env:GITHUB_REF_NAME"
+          gh release create $env:GITHUB_REF_NAME dist/Glide-Setup.exe dist/Glide-Setup.exe.sha256 --verify-tag --generate-notes --notes "[Code signing policy](https://github.com/$env:GITHUB_REPOSITORY/blob/main/README.md#code-signing-policy)" --title "Glide $env:GITHUB_REF_NAME"
           if ($LASTEXITCODE -ne 0) { exit 1 }

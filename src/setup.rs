@@ -8,7 +8,8 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
-use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteExW, ShellLink, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 type Answer = std::result::Result<String, String>;
@@ -46,12 +47,91 @@ pub fn login() -> bool {
 }
 
 pub fn set_login(on: bool) {
+    // A copy for tests would write its own path there.
+    if crate::rules::testing() {
+        return;
+    }
     if !on {
         unsafe {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("Glide"));
         }
     } else if let Ok(exe) = std::env::current_exe() {
         let _ = text(RUN, "Glide", &format!("\"{}\"", exe.display()));
+    }
+}
+
+/// Does the user want Glide to start with Windows? Also asked by the task, which stays when the
+/// switch is turned off, here or in Task Manager.
+pub fn wanted() -> bool {
+    let (mut v, mut n) = ([0u8; 12], 12u32);
+    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+    let off = unsafe { RegGetValueW(HKEY_CURRENT_USER, key, w!("Glide"), RRF_RT_REG_BINARY, None, Some(v.as_mut_ptr() as _), Some(&mut n)) }.is_ok() && v[0] & 1 == 1;
+    login() && !off
+}
+
+const TASK: &str = "Glide";
+
+/// Windows starts what is in its list one after the other, half a minute late. A task starts at once.
+fn task(user: &str, exe: &str) -> String {
+    let x = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let (user, exe) = (x(user), x(exe));
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Starts Glide right after sign-in.</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>--login</Arguments></Exec></Actions>
+</Task>
+"#
+    )
+}
+
+/// Ask Windows to start Glide first. Only making the task needs an administrator; Glide itself never
+/// gets more rights.
+pub fn early() -> Answer {
+    let exe = home();
+    if !exe.exists() {
+        return Err("Install Glide first.".into());
+    }
+    let of = |v: &str| std::env::var(v).unwrap_or_default();
+    let file = std::env::temp_dir().join(format!("glide-task-{}.xml", std::process::id()));
+    let words: Vec<u8> = "\u{feff}".encode_utf16().chain(task(&format!("{}\\{}", of("USERDOMAIN"), of("USERNAME")), &exe.display().to_string()).encode_utf16()).flat_map(u16::to_le_bytes).collect();
+    std::fs::write(&file, words).map_err(|e| e.to_string())?;
+    let tool = HSTRING::from(folder("SystemRoot").join("System32\\schtasks.exe").as_os_str());
+    let args = HSTRING::from(format!("/create /tn {TASK} /xml \"{}\" /f", file.display()));
+    let mut i = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(tool.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    let mut code = 1;
+    let asked = unsafe { ShellExecuteExW(&mut i) };
+    if asked.is_ok() && !i.hProcess.is_invalid() {
+        unsafe {
+            WaitForSingleObject(i.hProcess, 30_000);
+            let _ = GetExitCodeProcess(i.hProcess, &mut code);
+            let _ = CloseHandle(i.hProcess);
+        }
+    }
+    let _ = std::fs::remove_file(&file);
+    match (asked, code) {
+        (Err(e), _) if e.code() == ERROR_CANCELLED.to_hresult() => Err("Windows was not allowed to do it. Glide starts as before.".into()),
+        (Err(e), _) => Err(e.message()),
+        (_, 0) => Ok("From now on Glide starts right after sign-in.".into()),
+        (_, n) => Err(format!("Windows did not make the task (error {n}). Glide starts as before.")),
     }
 }
 
@@ -131,10 +211,14 @@ pub fn uninstall() -> Answer {
     touch::restore(true);
     watch::unblock_all();
     set_login(false);
+    // Without rights for that it stays, and finds nothing to start.
+    let _ = Command::new("schtasks.exe").args(["/delete", "/tn", TASK, "/f"]).creation_flags(HIDDEN).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
     let _ = std::fs::remove_file(shortcut());
     unsafe {
         let _ = RegDeleteKeyW(HKEY_CURRENT_USER, APPS);
     }
+    crate::brain::forget();
+    crate::hear::forget();
     let exe = home();
     let _ = std::fs::remove_file(exe.with_extension("old.exe"));
     match std::fs::remove_file(&exe) {
@@ -181,6 +265,13 @@ mod tests {
     #[test]
     fn only_the_setup_installs_itself() {
         assert!(named("Glide-Setup") && named("glide-setup (1)") && !named("glide") && !named("glide.old"));
+    }
+    #[test]
+    fn the_task_starts_the_right_thing_and_gets_no_more_rights() {
+        let t = task("PC\\A & B", "C:\\A & B\\glide.exe");
+        assert!(t.contains("<Command>C:\\A &amp; B\\glide.exe</Command><Arguments>--login</Arguments>"));
+        assert_eq!(t.matches("<UserId>PC\\A &amp; B</UserId>").count(), 2);
+        assert!(t.contains("LeastPrivilege") && !t.contains("Highest"));
     }
     #[test]
     fn the_linux_part_starts_as_a_script() {

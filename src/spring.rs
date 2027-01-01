@@ -22,6 +22,10 @@ impl Spring {
         self.target = at;
         self.vel = 0.0;
     }
+    /// How quick it is, and how much it swings: 1 not at all.
+    pub fn tune(&mut self, omega: f32, damping: f32) {
+        (self.omega, self.damping) = (omega, damping);
+    }
     pub fn kick(&mut self, vel: f32) {
         self.vel += vel;
     }

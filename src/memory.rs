@@ -13,6 +13,8 @@ pub struct User {
     pub name: String,
     pub bytes: u64,
     pub count: u32,
+    /// Part of the processor it uses.
+    pub cpu: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -20,6 +22,11 @@ pub struct Starter {
     pub name: String,
     pub on: bool,
     at: At,
+}
+
+#[cfg(test)]
+pub fn invented(name: &str, on: bool) -> Starter {
+    Starter { name: name.into(), on, at: At::Task(String::new()) }
 }
 
 /// Where Windows keeps whether it may start; Task Manager writes the same.
@@ -37,6 +44,8 @@ pub struct Memory {
     pub used: u64,
     pub users: Vec<User>,
     pub starters: Vec<Starter>,
+    /// Why it is slow; `None` until it was watched for a moment.
+    pub why: Option<Vec<String>>,
 }
 
 pub const LINUX: &str = "vmmemwsl";
@@ -55,6 +64,8 @@ pub struct Process {
     /// Time it has used, in 100 ns.
     pub cpu: u64,
     pub session: u32,
+    /// Bytes read and written since it began.
+    pub moved: u64,
 }
 
 /// Every process, also those we may not open.
@@ -74,15 +85,15 @@ pub fn raw() -> Vec<Process> {
     }
     let base = buf.as_ptr() as *const u8;
     let (mut out, mut at) = (vec![], 0usize);
-    // SYSTEM_PROCESS_INFORMATION: next entry, ..., own memory at 8, start and times at 32, name at 56, id at 80, session at 100.
-    while at + 104 <= buf.len() * 8 {
+    // SYSTEM_PROCESS_INFORMATION: next entry, ..., own memory at 8, start and times at 32, name at 56, id at 80, session at 100, bytes read and written at 232.
+    while at + 256 <= buf.len() * 8 {
         unsafe {
             let p = base.add(at);
             let own = *(p.add(8) as *const u64);
             let (len, text) = (*(p.add(56) as *const u16) as usize / 2, *(p.add(64) as *const *const u16));
             if len > 0 && !text.is_null() {
                 let long = |o: usize| *(p.add(o) as *const u64);
-                out.push(Process { name: String::from_utf16_lossy(std::slice::from_raw_parts(text, len)), own, pid: long(80) as u32, born: long(32), cpu: long(40) + long(48), session: *(p.add(100) as *const u32) });
+                out.push(Process { name: String::from_utf16_lossy(std::slice::from_raw_parts(text, len)), own, pid: long(80) as u32, born: long(32), cpu: long(40) + long(48), session: *(p.add(100) as *const u32), moved: long(232) + long(240) });
             }
             match *(p as *const u32) {
                 0 => break,
@@ -93,7 +104,8 @@ pub fn raw() -> Vec<Process> {
     out
 }
 
-pub fn words(exe: &str) -> String {
+/// The names that say more than those in the files.
+pub fn known(exe: &str) -> Option<&'static str> {
     let low = exe.to_lowercase();
     let known = [
         (LINUX, "Linux (WSL)"),
@@ -111,9 +123,14 @@ pub fn words(exe: &str) -> String {
         ("ms-teams.exe", "Teams"),
         ("glide.exe", "Glide"),
     ];
-    match known.iter().find(|k| k.0 == low) {
-        Some(k) => k.1.into(),
+    known.iter().find(|k| k.0 == low).map(|k| k.1)
+}
+
+pub fn words(exe: &str) -> String {
+    match known(exe) {
+        Some(k) => k.into(),
         None => {
+            let low = exe.to_lowercase();
             let s = low.strip_suffix(".exe").map_or(exe, |s| &exe[..s.len()]);
             let mut c = s.chars();
             c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
@@ -128,7 +145,7 @@ fn grouped(all: Vec<(String, u64)>) -> Vec<User> {
         let low = exe.to_lowercase();
         match out.iter_mut().find(|u| u.exe == low) {
             Some(u) => (u.bytes, u.count) = (u.bytes + bytes, u.count + 1),
-            None => out.push(User { name: words(&exe), exe: low, bytes, count: 1 }),
+            None => out.push(User { name: words(&exe), exe: low, bytes, count: 1, cpu: 0.0 }),
         }
     }
     out.sort_by_key(|u| std::cmp::Reverse(u.bytes));
@@ -160,6 +177,11 @@ impl Key {
         let mut b = [0u8; 12];
         let mut n = 12;
         unsafe { RegQueryValueExW(self.0, &HSTRING::from(name), None, None, Some(b.as_mut_ptr()), Some(&mut n)) }.is_ok().then_some(b)
+    }
+    fn text(&self, name: &str) -> Option<String> {
+        let mut b = [0u16; 256];
+        let mut n = size_of_val(&b) as u32;
+        unsafe { RegQueryValueExW(self.0, &HSTRING::from(name), None, None, Some(b.as_mut_ptr() as _), Some(&mut n)) }.is_ok().then(|| String::from_utf16_lossy(&b[..n as usize / 2]).trim_end_matches('\0').to_string())
     }
     fn set(&self, name: &str, kind: REG_VALUE_TYPE, v: &[u8]) -> bool {
         unsafe { RegSetValueExW(self.0, &HSTRING::from(name), None, kind, Some(v)) }.is_ok()
@@ -245,12 +267,21 @@ fn starters() -> Vec<Starter> {
     out
 }
 
-pub fn read() -> Memory {
+pub fn read(why: &mut crate::why::Why, disk: f32) -> Memory {
     let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     unsafe {
         let _ = GlobalMemoryStatusEx(&mut m);
     }
-    Memory { total: m.ullTotalPhys, used: m.ullTotalPhys - m.ullAvailPhys, users: grouped(raw().into_iter().map(|p| (p.name, p.own)).collect()), starters: starters() }
+    let all = raw();
+    let work = why.look(&all);
+    let (total, used) = (m.ullTotalPhys, m.ullTotalPhys - m.ullAvailPhys);
+    let mut users = grouped(all.into_iter().map(|p| (p.name, p.own)).collect());
+    for u in &mut users {
+        u.cpu = work.iter().flatten().find(|w| w.exe == u.exe).map_or(0.0, |w| w.cpu);
+    }
+    let reasons = why.say(work.as_deref(), used as f32 / total.max(1) as f32, users.first().map(|u| (u.name.as_str(), u.bytes)), disk);
+    let why = (work.is_some() || !reasons.is_empty()).then_some(reasons);
+    Memory { total, used, users, starters: starters(), why }
 }
 
 /// What Task Manager writes: even is on; odd is off, and since when.
@@ -274,15 +305,55 @@ pub fn set(s: &Starter, on: bool) -> bool {
     }
 }
 
-/// Everything in Linux ends; it starts again by itself when somebody needs it.
+const LINUXES: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
+/// This one runs in the virtual machine; without it Windows itself answers its calls.
+const IN_VM: u32 = 8;
+
+/// The Linux systems of this computer, and whether each needs the virtual machine.
+fn linuxes() -> Vec<(String, bool)> {
+    let Some(all) = Key::open(LINUXES, KEY_READ) else { return vec![] };
+    let one = |id: String| {
+        let k = Key::open(&format!("{LINUXES}\\{id}"), KEY_READ)?;
+        let v = k.value("Flags")?;
+        Some((k.text("DistributionName")?, u32::from_le_bytes([v[0], v[1], v[2], v[3]]) & IN_VM != 0))
+    };
+    all.names(true).into_iter().filter_map(one).collect()
+}
+
+/// What to tell `wsl.exe`. With a light Linux there its terminals must live on, so only the others
+/// are ended; the virtual machine then goes by itself, after about a minute.
+fn endings(all: &[(String, bool)]) -> Vec<Vec<String>> {
+    if all.iter().all(|l| l.1) {
+        return vec![vec!["--shutdown".into()]];
+    }
+    all.iter().filter(|l| l.1).map(|l| vec!["--terminate".into(), l.0.clone()]).collect()
+}
+
+/// The virtual machine ends; it starts again by itself when somebody needs it.
 pub fn stop_linux() {
     use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("wsl.exe").arg("--shutdown").creation_flags(0x0800_0000).spawn();
+    for args in endings(&linuxes()) {
+        let _ = std::process::Command::new("wsl.exe").args(args).creation_flags(0x0800_0000).spawn();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_light_linux_lives_on() {
+        let l = |n: &str, vm| (n.to_string(), vm);
+        assert_eq!(endings(&[l("Ubuntu", true)]), [["--shutdown"]]);
+        assert_eq!(endings(&[]), [["--shutdown"]]);
+        assert_eq!(endings(&[l("GlideLight", false), l("Ubuntu", true), l("Debian", true)]), [["--terminate", "Ubuntu"], ["--terminate", "Debian"]]);
+    }
+
+    #[test]
+    #[ignore = "shows the Linux systems of this computer"]
+    fn linuxes_here() {
+        println!("{:?} -> {:?}", linuxes(), endings(&linuxes()));
+    }
+
     #[test]
     fn processes_of_one_program_are_one() {
         let g = grouped(vec![("Code.exe".into(), 5), ("vmmemWSL".into(), 7), ("code.exe".into(), 6), ("tool.exe".into(), 1)]);

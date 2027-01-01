@@ -1,0 +1,26 @@
+#!/bin/bash
+# docker for a Linux without a virtual machine. Containers need a real Linux kernel, so the command
+# is handed to the Linux that has one (WSL 2). That starts when it is needed, and ends by itself
+# some time after the last container. The same file serves as gdocker.
+# Another Linux than Ubuntu:  export GLIDE_DOCKER=Debian
+there=${GLIDE_DOCKER:-Ubuntu}
+wsl=/mnt/c/Windows/System32/wsl.exe
+if [[ $PWD == /mnt/[a-z] || $PWD == /mnt/[a-z]/* ]]; then
+    at=$PWD
+else
+    at='~'
+    case "${1:-}" in
+        build|buildx|compose|cp|run|create)
+            echo "docker: $PWD is only in the light Linux, $there cannot see it. Use a folder on a Windows drive, like /mnt/c." >&2 ;;
+    esac
+fi
+"$wsl" -d "$there" --cd "$at" --exec sh -c '
+    tool=$1; shift
+    if [ "$tool" = gdocker ] && [ -x "$HOME/.local/bin/gdocker" ]; then "$HOME/.local/bin/gdocker" "$@"; else docker "$@"; fi
+    code=$?
+    # Windows ends a Linux nobody uses, also with containers in it. One of these waits beside them.
+    if [ -n "$(docker ps -q 2>/dev/null)" ]; then
+        setsid -f flock -n "/tmp/glide-docker-$(id -u)" sh -c "while [ -n \"\$(docker ps -q 2>/dev/null)\" ]; do sleep 30; done" >/dev/null 2>&1 </dev/null
+    fi
+    exit $code
+' sh "$(basename "$0")" "$@"

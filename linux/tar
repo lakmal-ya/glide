@@ -1,0 +1,27 @@
+#!/bin/sh
+# Ubuntu's tar unpacks with a system call (openat2) that WSL 1 does not have. Unpacking goes to
+# bsdtar, everything else to the usual tar. Made for Glide's light Linux.
+x=
+first=1
+for a; do
+  case $a in
+    --) break ;;
+    --extract|--get) x=1 ;;
+    --*) ;;
+    -*) s=${a%%[fCTXIbHKNVgF]*}; case $s in *x*) x=1 ;; esac ;;
+    *) [ $first ] && { s=${a%%[fCTXIbHKNVgF]*}; case $s in *x*) x=1 ;; esac; } ;;
+  esac
+  first=
+done
+[ $x ] || exec /usr/bin/tar "$@"
+n=$#
+while [ $n -gt 0 ]; do
+  a=$1; shift; n=$((n-1))
+  case $a in
+    # bsdtar does these anyway or does not know them.
+    --warning=*|--overwrite|--wildcards|--no-overwrite-dir|--delay-directory-restore|--force-local) ;;
+    --get) set -- "$@" --extract ;;
+    *) set -- "$@" "$a" ;;
+  esac
+done
+exec bsdtar "$@"

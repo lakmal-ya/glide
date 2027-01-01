@@ -145,11 +145,23 @@ fn seconds(s: &str) -> Option<i64> {
 }
 
 pub fn now() -> i64 {
+    #[cfg(test)]
+    if let Some(t) = STOPPED.get() {
+        return t;
+    }
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
+// For pictures that look the same every day.
+#[cfg(test)]
+thread_local!(pub static STOPPED: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) });
+
 /// When this day began here.
 pub fn midnight(now: i64) -> i64 {
+    #[cfg(test)]
+    if STOPPED.get().is_some() {
+        return now.div_euclid(DAY) * DAY;
+    }
     let (l, u) = unsafe { (GetLocalTime(), GetSystemTime()) };
     let day = |t: &windows::Win32::Foundation::SYSTEMTIME| t.wHour as i64 * 60 + t.wMinute as i64;
     // Between -12 and +14 hours, whatever the date does.

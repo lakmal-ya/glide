@@ -92,7 +92,7 @@ impl Expose {
                 let all = rect(0.0, 0.0, size.0, size.1);
                 let mut glass = Glass::new(gfx, all, Kind::Bar)?;
                 glass.go(all, 0.0, true);
-                glass.look(&Look { tint: theme.thin, rim: theme.rim })?;
+                glass.look(&Look { tint: theme.thin, rim: theme.rim, shiny: false })?;
                 root.Children()?.InsertAtTop(&glass.root)?;
                 Ok::<_, Error>((target, root, glass, size))
             })();

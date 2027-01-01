@@ -16,12 +16,19 @@ pub const CALENDAR: usize = 1;
 pub const SYSTEM: usize = 2;
 pub const MUSIC: usize = 3;
 pub const AI: usize = 4;
-pub const COUNT: usize = 5;
+pub const TODO: usize = 5;
+pub const COUNT: usize = 6;
 const GAP: f32 = 16.0;
 const EDGE: f32 = 22.0;
 pub const SMALL: f32 = 164.0;
 pub const WIDE: f32 = 2.0 * SMALL + GAP;
 const LOW: f32 = 104.0;
+/// Lines of things to do.
+pub const LINES: usize = 5;
+
+pub fn todo_height(n: usize) -> f32 {
+    38.0 + 26.0 * n.clamp(1, LINES) as f32 + 10.0
+}
 
 pub struct Board {
     hwnd: HWND,
@@ -34,7 +41,7 @@ pub struct Board {
 }
 
 /// Where each one goes; `None` if it is not wanted. Small ones share a row.
-fn places(on: [bool; COUNT]) -> [Option<Rect>; COUNT] {
+pub fn places(on: [bool; COUNT], things: usize) -> [Option<Rect>; COUNT] {
     let mut out = [None; COUNT];
     let (mut x, mut y) = (0.0, 0.0);
     for i in [CLOCK, CALENDAR] {
@@ -46,18 +53,30 @@ fn places(on: [bool; COUNT]) -> [Option<Rect>; COUNT] {
     if x > 0.0 {
         y += SMALL + GAP;
     }
-    for i in [SYSTEM, AI, MUSIC] {
+    for i in [TODO, SYSTEM, AI, MUSIC] {
         if on[i] {
-            out[i] = Some(rect(EDGE, EDGE + y, WIDE, LOW));
-            y += LOW + GAP;
+            let h = if i == TODO { todo_height(things) } else { LOW };
+            out[i] = Some(rect(EDGE, EDGE + y, WIDE, h));
+            y += h + GAP;
         }
     }
     out
 }
 
-fn wanted(s: &State) -> [bool; COUNT] {
+pub fn wanted(s: &State) -> [bool; COUNT] {
     let c = &s.cfg;
-    [c.widget_clock, c.widget_calendar, c.widget_system, c.widget_music && s.media.is_some(), c.widget_ai && s.ai.is_some()]
+    [c.widget_clock, c.widget_calendar, c.widget_system, c.widget_music && s.media.is_some(), c.widget_ai && s.ai.is_some(), c.widget_todo]
+}
+
+pub fn draw(ui: &mut Ui, i: usize) {
+    match i {
+        CLOCK => ui.clock(),
+        CALENDAR => ui.small_month(),
+        SYSTEM => ui.rings(),
+        AI => ui.tokens(),
+        TODO => ui.things(),
+        _ => ui.player(),
+    }
 }
 
 impl Board {
@@ -71,7 +90,7 @@ impl Board {
             let root = gfx.compositor.CreateContainerVisual()?;
             target.SetRoot(&root)?;
             let one = || Glass::new(gfx, rect(0.0, 0.0, SMALL, SMALL), Kind::Panel);
-            let glass = [one()?, one()?, one()?, one()?, one()?];
+            let glass = [one()?, one()?, one()?, one()?, one()?, one()?];
             for g in &glass {
                 root.Children()?.InsertAtTop(&g.root)?;
             }
@@ -84,9 +103,20 @@ impl Board {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
-    pub fn look(&mut self, t: &Theme) {
+    /// Where it lies on the screen, in pixels.
+    pub fn area(&self) -> RECT {
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut r) };
+        r
+    }
+    pub fn unbend(&mut self) {
+        self.glass.iter_mut().for_each(Glass::unbend);
+        self.dirty = [true; COUNT];
+    }
+    /// `clear`: nothing but the bent edge lies between them and the wallpaper.
+    pub fn look(&mut self, t: &Theme, clear: bool, shiny: bool) {
         for g in &self.glass {
-            let _ = g.look(&Look { tint: t.tint, rim: t.rim });
+            let _ = g.look(&Look { tint: if clear { t.thin } else { t.tint }, rim: t.rim, shiny });
         }
         self.dirty = [true; COUNT];
     }
@@ -94,7 +124,7 @@ impl Board {
     pub fn place(&mut self, screen: RECT, scale: f32, left: bool) {
         self.scale = scale;
         let px = |v: f32| (v * scale).round() as i32;
-        let (w, h) = (px(WIDE + 2.0 * EDGE), px(SMALL + 3.0 * LOW + 4.0 * GAP + 2.0 * EDGE));
+        let (w, h) = (px(WIDE + 2.0 * EDGE), px(SMALL + 3.0 * LOW + todo_height(LINES) + 5.0 * GAP + 2.0 * EDGE));
         let x = if left { screen.left } else { screen.right - w };
         unsafe {
             let _ = SetWindowPos(self.hwnd, None, x, screen.top + px(views::BAR), w, h, SWP_NOACTIVATE | SWP_NOZORDER);
@@ -139,8 +169,9 @@ impl Board {
         self.glass.iter_mut().for_each(|g| drop(g.forget(gfx)));
         self.dirty = [true; COUNT];
     }
-    pub fn paint(&mut self, gfx: &Gfx, s: &State, t: Theme, calm: bool) {
-        for (i, place) in places(wanted(s)).into_iter().enumerate() {
+    pub fn paint(&mut self, gfx: &Gfx, s: &State, t: Theme, calm: bool, wall: Option<&crate::lens::Part>) {
+        let area = self.area();
+        for (i, place) in places(wanted(s), s.todo.next().len()).into_iter().enumerate() {
             let g = &mut self.glass[i];
             g.show(place.is_some());
             let Some(r) = place else {
@@ -150,22 +181,24 @@ impl Board {
             };
             let fresh = g.gone();
             g.go(r, 24.0, calm || fresh);
+            let _ = g.bend(gfx, wall, (area.left, area.top), self.scale);
             if std::mem::take(&mut self.dirty[i]) {
                 let mut hits = vec![];
                 let _ = g.paint(gfx, 0, (r.w, r.h), self.scale, |p| {
                     let mut ui = Ui { p, s, t, hits: vec![], hover: None };
-                    match i {
-                        CLOCK => ui.clock(),
-                        CALENDAR => ui.small_month(),
-                        SYSTEM => ui.rings(),
-                        AI => ui.tokens(),
-                        _ => ui.player(),
-                    }
+                    draw(&mut ui, i);
                     hits = ui.hits;
                 });
                 self.hits[i] = hits;
             }
             let _ = g.apply(self.scale);
+        }
+    }
+    /// A finger on one of them; `None`: gone.
+    pub fn press(&mut self, gfx: &Gfx, at: Option<(i32, i32)>) {
+        let at = at.map(|(x, y)| (x as f32 / self.scale, y as f32 / self.scale));
+        for g in &mut self.glass {
+            let _ = g.press(gfx, at.filter(|p| g.shown() && g.target().has(p.0, p.1)));
         }
     }
     pub fn under(&self, x: i32, y: i32) -> Option<Act> {
@@ -190,12 +223,12 @@ mod tests {
     use super::*;
     #[test]
     fn widgets_close_up() {
-        let p = places([true; COUNT]);
+        let p = places([true; COUNT], 0);
         assert_eq!(p[CALENDAR].unwrap().x, EDGE + SMALL + GAP);
-        assert_eq!(p[MUSIC].unwrap().bottom(), EDGE + SMALL + 3.0 * (LOW + GAP));
-        let p = places([false, true, false, true, false]);
+        assert_eq!(p[MUSIC].unwrap().bottom(), EDGE + SMALL + 3.0 * (LOW + GAP) + todo_height(1) + GAP);
+        let p = places([false, true, false, true, false, false], 0);
         assert_eq!(p[CALENDAR].unwrap(), rect(EDGE, EDGE, SMALL, SMALL));
         assert_eq!(p[MUSIC].unwrap().y, EDGE + SMALL + GAP);
-        assert_eq!(places([false, false, true, false, false])[SYSTEM].unwrap().y, EDGE);
+        assert_eq!(places([false, false, true, false, false, false], 0)[SYSTEM].unwrap().y, EDGE);
     }
 }

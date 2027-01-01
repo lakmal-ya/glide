@@ -26,7 +26,8 @@ pub fn row(scales: &[f32], breaks: &[usize], icon: f32) -> Row {
     let mut at = vec![];
     for (i, s) in scales.iter().enumerate() {
         if i > 0 {
-            x += GAP + if breaks.contains(&i) { LINE } else { 0.0 };
+            // The gap grows with an icon that is just coming.
+            x += GAP * s.min(1.0) + if breaks.contains(&i) { LINE } else { 0.0 };
         }
         at.push((x, icon * s));
         x += icon * s;

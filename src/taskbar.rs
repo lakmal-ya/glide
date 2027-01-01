@@ -63,6 +63,23 @@ pub fn hide() -> bool {
     true
 }
 
+/// Started right after sign-in there may be no taskbar yet. False: none came within a minute.
+pub fn wait() -> bool {
+    let since = std::time::Instant::now();
+    let mut there = None;
+    while since.elapsed().as_secs() < 60 {
+        if let Some(h) = main_window() {
+            // It exists a moment before it is ready.
+            let from = *there.get_or_insert_with(std::time::Instant::now);
+            if unsafe { IsWindowVisible(h) }.as_bool() || from.elapsed().as_secs() >= 3 {
+                return true;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
+}
+
 /// Explorer shows it again now and then.
 pub fn keep_hidden() {
     for h in windows() {
@@ -130,10 +147,19 @@ pub fn spawn_guard(pid: &str) -> bool {
     std::env::current_exe().is_ok_and(|exe| std::process::Command::new(exe).args(["--guard", pid]).creation_flags(DETACHED).spawn().is_ok())
 }
 
+/// It broke; nobody ended it. Task Manager leaves 1 and scripts leave -1, and that is meant.
+fn broke(code: u32) -> bool {
+    // A panic, or an error of Windows other than Ctrl+C.
+    code == 101 || (0xC000_0000..u32::MAX).contains(&code) && code != 0xC000_013A
+}
+
 pub fn guard(pid: u32) {
+    let since = std::time::Instant::now();
+    let mut code = 0;
     unsafe {
-        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
             WaitForSingleObject(h, INFINITE);
+            let _ = GetExitCodeProcess(h, &mut code);
             let _ = CloseHandle(h);
         }
     }
@@ -146,6 +172,12 @@ pub fn guard(pid: u32) {
         let taskbar = !note().is_some_and(|n| n.1 == pid) || restore();
         let touchpad = !crate::touch::noted_by(pid) || crate::touch::restore(true);
         if taskbar && touchpad {
+            // Back again, unless it breaks as soon as it starts.
+            if broke(code) && since.elapsed().as_secs() >= 60 {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).spawn();
+                }
+            }
             return;
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -191,6 +223,11 @@ impl Drop for Strip {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_what_broke_comes_back() {
+        assert!([101, 0xC000_0005, 0xC000_0409].into_iter().all(super::broke));
+        assert!(![0, 1, u32::MAX, 0xC000_013A, 0x4001_0004].into_iter().any(super::broke));
+    }
     #[test]
     fn note_is_read_back_or_ignored() {
         assert_eq!(super::parse("2\n123\n"), Some((2, 123)));

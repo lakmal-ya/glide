@@ -1,0 +1,60 @@
+#!/usr/bin/python3
+"""Makes programs start in a Linux without a virtual machine (WSL 1).
+
+WSL 1 does not start a program whose parts ask for different alignment ("exec format error");
+node and php do, for large pages that WSL 1 does not have. This writes the usual 4096 into the
+header of such files; their code stays as it is.
+Run by apt after each change. By hand, for a program from elsewhere: sudo glide-fit file..."""
+import os, shutil, struct, sys
+
+PAGE = 0x1000
+
+
+def fit(path):
+    """True if the file had to be changed."""
+    with open(path, "rb") as f:
+        head = f.read(64)
+        # 64 bit, little endian, a program or something that can be one, for x86-64.
+        if len(head) < 64 or head[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<HH", head, 16) not in ((2, 62), (3, 62)):
+            return False
+        at, size, count = struct.unpack_from("<Q", head, 32)[0], *struct.unpack_from("<HH", head, 54)
+        if size != 56:
+            return False
+        f.seek(at)
+        table = f.read(size * count)
+    parts = [(i, *struct.unpack_from("<IIQQQQQQ", table, i * size)) for i in range(len(table) // size)]
+    loads = [p for p in parts if p[1] == 1]
+    if len({p[8] for p in loads}) < 2 or any((p[3] - p[4]) % PAGE for p in loads):
+        return False
+    # A copy that takes the place of the file: one that runs cannot be written to.
+    new = path + ".glide-fit"
+    try:
+        shutil.copy2(path, new)
+        s = os.stat(path)
+        os.chown(new, s.st_uid, s.st_gid)
+        os.chmod(new, s.st_mode & 0o7777)
+        with open(new, "r+b") as f:
+            for p in loads:
+                f.seek(at + p[0] * size + 48)
+                f.write(struct.pack("<Q", PAGE))
+        os.replace(new, path)
+    finally:
+        if os.path.exists(new):
+            os.remove(new)
+    return True
+
+
+def main():
+    files = sys.argv[1:]
+    if not files:
+        for d in ("/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin"):
+            files += [e.path for e in os.scandir(d) if e.is_file(follow_symlinks=False) and not e.name.endswith(".glide-fit")]
+    for f in files:
+        try:
+            if fit(os.path.realpath(f)):
+                print("glide-fit:", f)
+        except OSError as e:
+            print("glide-fit:", f, e.strerror, file=sys.stderr)
+
+
+main()

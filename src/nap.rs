@@ -135,7 +135,7 @@ pub fn state() -> (u32, u64) {
 mod tests {
     use super::*;
     fn p(cpu: u64, own: u64) -> Process {
-        Process { name: "a.exe".into(), own, pid: 1, born: 1, cpu, session: 1 }
+        Process { name: "a.exe".into(), own, pid: 1, born: 1, cpu, session: 1, moved: 0 }
     }
     #[test]
     fn sleeps_once_after_five_quiet_minutes() {

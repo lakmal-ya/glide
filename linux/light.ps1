@@ -29,6 +29,18 @@ cd / && tar --one-file-system --numeric-owner --xattrs -cf "$(wslpath -u "$1")" 
 printf '[boot]\nsystemd=false\n\n[network]\ngenerateResolvConf=false\n\n[user]\ndefault=%s\n' "$2" > /etc/wsl.conf
 ln -sfn "$(wslpath -u "$1")/Glide/resolv.conf" /etc/resolv.conf
 '@ @($env:LOCALAPPDATA, $user)
+    # What WSL 1 cannot do itself: unpack with the tar of Ubuntu, and start node and php. Docker is
+    # asked of the Linux with a virtual machine.
+    Linux GlideLight root @'
+export DEBIAN_FRONTEND=noninteractive
+d=$(wslpath -u "$1")
+command -v bsdtar > /dev/null || { apt-get update -q; apt-get install -yq --no-install-recommends libarchive-tools; } > /dev/null 2>&1
+command -v bsdtar > /dev/null && install -m 755 "$d/tar" /usr/local/bin/tar
+install -m 755 "$d/glide-fit" /usr/local/sbin/glide-fit
+install -m 755 "$d/docker" /usr/local/bin/docker && ln -sfn docker /usr/local/bin/gdocker
+echo 'DPkg::Post-Invoke { "/usr/local/sbin/glide-fit || true"; };' > /etc/apt/apt.conf.d/99glide-fit
+glide-fit
+'@ $PSScriptRoot
     wsl.exe --terminate GlideLight | Out-Null
     Write-Host 'Done. The switch is in the settings of Glide, under Terminal.'
 } finally {

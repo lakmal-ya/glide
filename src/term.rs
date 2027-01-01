@@ -2,6 +2,7 @@
 //!
 //! `alacritty_terminal` runs the shell and understands what it says; the window, the keys, the
 //! mouse and the picture are ours. Nothing is painted unless something changed.
+use crate::again::{self, Ear, Mine, Saved, Tab};
 use crate::app::{copy, registry, PERSONAL};
 use crate::config::Config;
 use crate::gfx::*;
@@ -14,7 +15,7 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{self, viewport_to_point, Term, TermMode};
 use alacritty_terminal::tty::{self, EventedPty, EventedReadWrite};
-use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb, StdSyncHandler};
 use polling::os::iocp::{CompletionPacket, PollerIocpExt};
 use polling::{PollMode, Poller};
 use std::cell::RefCell;
@@ -51,6 +52,9 @@ const TABS: f32 = 28.0;
 const PAD: f32 = 7.0;
 const WAKE: u32 = WM_APP + 1;
 const FRAME: usize = 1;
+const KEEP: usize = 2;
+/// What is on the screen is written down this often, but only if something is new.
+const KEEP_EVERY: u32 = 60_000;
 const FONTS: [&str; 5] = ["Menlo", "MesloLGS Nerd Font Mono", "MesloLGS NF", "Cascadia Mono", "Consolas"];
 
 pub struct Profile {
@@ -188,12 +192,17 @@ struct Pty {
     inner: tty::Pty,
     poll: Option<Arc<Poller>>,
     read: usize,
+    ear: Ear,
+    folder: Arc<Mutex<String>>,
 }
 
 impl std::io::Read for Pty {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.reader().read(buf)?;
         self.read += n;
+        if let Some(f) = self.ear.hear(&buf[..n]) {
+            *self.folder.lock().unwrap_or_else(|e| e.into_inner()) = f;
+        }
         if self.read >= 0x8000 {
             self.read = 0;
             if let Some(poll) = &self.poll {
@@ -261,6 +270,13 @@ struct Session {
     term: Arc<FairMutex<Term<Proxy>>>,
     tx: EventLoopSender,
     title: String,
+    /// Where the shell is, if it says so.
+    folder: Arc<Mutex<String>>,
+    /// The last text to write down; an editor may cover it.
+    text: String,
+    /// It shows old text above a new shell; the user is looking further up.
+    low: bool,
+    away: bool,
 }
 
 /// The one without a virtual machine: `linux/light.ps1` makes it.
@@ -298,11 +314,11 @@ fn parts(line: &str) -> Vec<String> {
     out
 }
 
-fn shell(cfg: &Config) -> tty::Shell {
+fn shell(cfg: &Config) -> (String, Vec<String>) {
     let own = cfg.terminal_shell.trim();
     if !own.is_empty() {
         let mut all = parts(own).into_iter();
-        return tty::Shell::new(all.next().unwrap_or_default(), all.collect());
+        return (all.next().unwrap_or_default(), all.collect());
     }
     let mut n = 0u32;
     let linux = unsafe {
@@ -317,29 +333,73 @@ fn shell(cfg: &Config) -> tty::Shell {
         )
     }
     .is_ok();
-    if linux { tty::Shell::new("wsl.exe".into(), vec!["--cd".into(), "~".into()]) } else { tty::Shell::new("powershell.exe".into(), vec!["-NoLogo".into()]) }
+    if linux { ("wsl.exe".into(), vec!["--cd".into(), "~".into()]) } else { ("powershell.exe".into(), vec!["-NoLogo".into()]) }
 }
 
 impl Session {
-    fn new(id: u32, cfg: &Config, size: Size, cell: (u16, u16)) -> std::io::Result<Session> {
+    /// `old`: a tab from before the computer was restarted, and when that was.
+    fn new(id: u32, cfg: &Config, size: Size, cell: (u16, u16), old: Option<(Tab, &str)>) -> std::io::Result<Session> {
         // Linux only sees the variables named in WSLENV.
         let pass = "COLORTERM:TERM_PROGRAM";
         let wslenv = std::env::var("WSLENV").map_or(pass.to_string(), |v| format!("{v}:{pass}"));
         let env = [("COLORTERM", "truecolor"), ("TERM_PROGRAM", "Glide"), ("WSLENV", &wslenv)];
+        let (old, when) = old.unwrap_or_default();
+        // The library keeps the parts of its own type to itself.
+        let (program, args) = shell(cfg);
+        let (args, start) = again::there(&program, &args, &old.folder);
         let options = tty::Options {
-            shell: Some(shell(cfg)),
-            working_directory: std::env::var_os("USERPROFILE").map(Into::into),
+            shell: Some(tty::Shell::new(program, args)),
+            working_directory: start.or_else(|| std::env::var_os("USERPROFILE").map(Into::into)),
             env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             ..Default::default()
         };
         let w = WindowSize { num_lines: size.rows as u16, num_cols: size.cols as u16, cell_width: cell.0, cell_height: cell.1 };
-        let pty = Pty { inner: tty::new(&options, w, id as u64)?, poll: None, read: 0 };
+        let folder = Arc::new(Mutex::new(if again::safe(&old.folder) { old.folder } else { String::new() }));
+        let pty = Pty { inner: tty::new(&options, w, id as u64)?, poll: None, read: 0, ear: Ear::default(), folder: folder.clone() };
         let conf = term::Config { scrolling_history: 10_000, ..Default::default() };
-        let term = Arc::new(FairMutex::new(Term::new(conf, &size, Proxy(id))));
+        let mut term = Term::new(conf, &size, Proxy(id));
+        let low = !old.text.is_empty();
+        if low {
+            // Into the history, before the shell says anything. Its console begins with an empty screen.
+            let text = format!("{}\x1b[0;2m[Restored {when}]\x1b[0m\r\n\x1b[2J\x1b[H", old.text);
+            Processor::<StdSyncHandler>::new().advance(&mut term, text.as_bytes());
+        }
+        let term = Arc::new(FairMutex::new(term));
         let run = EventLoop::new(term.clone(), Proxy(id), pty, false, false)?;
         let tx = run.channel();
         run.spawn();
-        Ok(Session { id, term, tx, title: "Terminal".into() })
+        Ok(Session { id, term, tx, title: "Terminal".into(), folder, text: old.text, low, away: false })
+    }
+    /// Keep the old text and the new prompt together until the screen is full.
+    fn settle(&mut self) {
+        if !self.low || self.away {
+            return;
+        }
+        let mut t = self.term.lock();
+        if t.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        let g = t.grid();
+        let (rows, cols) = (g.screen_lines(), g.columns());
+        let last = (0..rows).rev().find(|l| (0..cols).any(|c| !g[Line(*l as i32)][Column(c)].c.is_whitespace())).map_or(0, |l| l + 1);
+        let used = last.max(g.cursor.point.line.0.max(0) as usize + 1);
+        let (up, now) = (again::lift(rows, used, g.history_size()), g.display_offset());
+        self.low = up > 0;
+        if up != now {
+            t.scroll_display(Scroll::Delta(up as i32 - now as i32));
+        }
+    }
+    /// After the user moved through the history: down at the new shell, or away from it?
+    fn moved(&mut self) {
+        self.away = false;
+        let now = self.term.lock().grid().display_offset();
+        self.settle();
+        if self.low && now > self.term.lock().grid().display_offset() {
+            self.away = true;
+            let mut t = self.term.lock();
+            let d = now as i32 - t.grid().display_offset() as i32;
+            t.scroll_display(Scroll::Delta(d));
+        }
     }
     fn write(&self, s: impl Into<Vec<u8>>) {
         let v: Vec<u8> = s.into();
@@ -363,6 +423,7 @@ impl Drop for Session {
 enum Ev {
     Wake,
     Frame,
+    Keep,
     Size,
     Scale(RECT),
     Focus(bool),
@@ -432,6 +493,14 @@ struct Window {
     dirty: bool,
     last: Instant,
     waiting: bool,
+    /// Where this window is written down.
+    mine: Option<Mine>,
+    /// Something is new since then, and the clock runs.
+    news: bool,
+    /// Windows is about to end; the shells may go before us.
+    ending: bool,
+    /// So many tabs are about to come back; the room for them is there from the start.
+    expect: usize,
 }
 
 fn fonts(gfx: &Gfx, size: f32, scale: f32) -> Result<Fonts> {
@@ -467,7 +536,19 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         WM_ERASEBKGND => return LRESULT(1),
         CALL => return LRESULT(answer_call(h) as isize),
         WAKE => Ev::Wake,
+        WM_TIMER if w.0 == KEEP => Ev::Keep,
         WM_TIMER => Ev::Frame,
+        // All are asked before any is ended, so the shells are still there.
+        WM_QUERYENDSESSION => {
+            ending(true);
+            return LRESULT(1);
+        }
+        WM_ENDSESSION => {
+            if w.0 == 0 {
+                ending(false);
+            }
+            return LRESULT(0);
+        }
         WM_SIZE => Ev::Size,
         WM_DPICHANGED => Ev::Scale(*(l.0 as *const RECT)),
         WM_ACTIVATE => {
@@ -490,6 +571,12 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             Ev::Wheel((w.0 >> 16) as i16 as f32 / 120.0, p.x, p.y)
         }
         WM_DESTROY => {
+            // Closed by the user, or the last shell ended: nothing to bring back.
+            APP.with(|a| {
+                if let Some(w) = a.try_borrow().ok().as_ref().and_then(|a| a.as_ref()).filter(|w| !w.ending) {
+                    w.mine.iter().for_each(Mine::forget);
+                }
+            });
             PostQuitMessage(0);
             return LRESULT(0);
         }
@@ -519,6 +606,19 @@ fn pump() {
     }
 }
 
+/// Windows ends, or it does not after all.
+fn ending(yes: bool) {
+    APP.with(|a| {
+        // If it is busy, what was written down within the last minute has to do.
+        if let Some(w) = a.try_borrow_mut().ok().as_mut().and_then(|a| a.as_mut()) {
+            if yes {
+                w.keep();
+            }
+            w.ending = yes;
+        }
+    });
+}
+
 /// Which part of a window with a frame this point is.
 fn place(h: HWND, x: i32, y: i32) -> u32 {
     unsafe {
@@ -546,7 +646,8 @@ fn place(h: HWND, x: i32, y: i32) -> u32 {
 }
 
 impl Window {
-    fn new() -> Result<Window> {
+    /// `first`: with a new shell in it.
+    fn new(first: bool) -> Result<Window> {
         unsafe {
             let queue = CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?;
             let cfg = Config::load();
@@ -616,12 +717,18 @@ impl Window {
                 dirty: true,
                 last: Instant::now(),
                 waiting: false,
+                mine: Mine::take(None),
+                news: false,
+                ending: false,
+                expect: 0,
             };
             // 80 by 24, as ever.
             let px = |v: f32| (v * scale).ceil() as i32;
             let (cw, ch) = w.fonts.cell;
             let _ = SetWindowPos(hwnd, None, 0, 0, px(80.0 * cw + 2.0 * PAD), px(24.0 * ch + BAR + PAD + 2.0), SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
-            w.open()?;
+            if first {
+                w.open()?;
+            }
             Ok(w)
         }
     }
@@ -634,21 +741,74 @@ impl Window {
         (r.right as f32 / self.scale, r.bottom as f32 / self.scale)
     }
     fn top(&self) -> f32 {
-        BAR + if self.tabs.len() > 1 { TABS } else { 0.0 } + 2.0
+        BAR + if self.tabs.len().max(self.expect) > 1 { TABS } else { 0.0 } + 2.0
     }
     fn tab(&self) -> &Session {
         &self.tabs[self.at]
     }
 
     fn open(&mut self) -> Result<()> {
+        self.open_with(None)
+    }
+
+    fn open_with(&mut self, old: Option<(Tab, &str)>) -> Result<()> {
         let cell = ((self.fonts.cell.0 * self.scale) as u16, (self.fonts.cell.1 * self.scale) as u16);
-        let s = Session::new(self.next, &self.cfg, self.size, cell).map_err(|e| Error::new(E_FAIL, e.to_string()))?;
+        let s = Session::new(self.next, &self.cfg, self.size, cell, old).map_err(|e| Error::new(E_FAIL, e.to_string()))?;
         self.next += 1;
         let at = if self.tabs.is_empty() { 0 } else { self.at + 1 };
         self.tabs.insert(at, s);
         self.at = at;
         self.fit();
         Ok(())
+    }
+
+    /// The window as it was before the computer went off.
+    fn bring_back(&mut self, s: Saved) -> Result<()> {
+        self.expect = s.tabs.len();
+        self.fit();
+        for t in s.tabs {
+            self.open_with(Some((t, &s.when)))?;
+        }
+        self.expect = 0;
+        self.at = s.front.min(self.tabs.len().saturating_sub(1));
+        self.fit();
+        Ok(())
+    }
+
+    /// Write down what would come back after a restart.
+    fn keep(&mut self) {
+        self.news = false;
+        let Some(mine) = &self.mine else { return };
+        // The one that waits is nobody's yet.
+        if self.ending || self.tabs.is_empty() || unsafe { !GetPropW(self.hwnd, READY).is_invalid() } {
+            return;
+        }
+        if !Config::load().terminal_again {
+            return mine.forget();
+        }
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        unsafe {
+            let _ = GetWindowPlacement(self.hwnd, &mut p);
+        }
+        let mut tabs = vec![];
+        for t in &mut self.tabs {
+            if let Some(s) = again::text(&t.term.lock()) {
+                t.text = s;
+            }
+            tabs.push(Tab { folder: t.folder.lock().unwrap_or_else(|e| e.into_inner()).clone(), text: t.text.clone() });
+        }
+        let r = p.rcNormalPosition;
+        let small = p.showCmd == SW_SHOWMINIMIZED.0 as u32;
+        let zoomed = p.showCmd == SW_SHOWMAXIMIZED.0 as u32 || small && p.flags.contains(WPF_RESTORETOMAXIMIZED);
+        mine.write(&Saved { when: crate::app::moment(), place: [r.left, r.top, r.right, r.bottom], zoomed, small, front: self.at, tabs });
+    }
+
+    /// Something is new; within a minute it is written down.
+    fn note(&mut self) {
+        if !self.news && self.mine.is_some() {
+            self.news = true;
+            unsafe { SetTimer(Some(self.hwnd), KEEP, KEEP_EVERY, None) };
+        }
     }
 
     fn shut(&mut self, i: usize) {
@@ -700,6 +860,8 @@ impl Window {
                 while let Ok((id, e)) = self.inbox.try_recv() {
                     self.heard(id, e);
                 }
+                self.tabs.iter_mut().for_each(Session::settle);
+                self.note();
             }
             Ev::Frame => {
                 unsafe {
@@ -707,7 +869,16 @@ impl Window {
                 }
                 self.waiting = false;
             }
-            Ev::Size => self.fit(),
+            Ev::Keep => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), KEEP);
+                }
+                self.keep();
+            }
+            Ev::Size => {
+                self.fit();
+                self.note();
+            }
             Ev::Scale(r) => {
                 self.scale = unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0;
                 self.zoom_font(self.font);
@@ -830,6 +1001,7 @@ impl Window {
                     _ => Scroll::Bottom,
                 };
                 self.tab().term.lock().scroll_display(how);
+                self.tabs[self.at].moved();
             }
             VK_SPACE if ctrl => self.send(vec![0]),
             _ if alt && !ctrl && (VK_1.0..=VK_9.0).contains(&k.0) => {
@@ -855,6 +1027,7 @@ impl Window {
             t.selection = None;
             t.scroll_display(Scroll::Bottom);
         }
+        self.tabs[self.at].moved();
         self.tab().write(s);
         self.dirty = true;
     }
@@ -871,6 +1044,8 @@ impl Window {
         let mut s = String::from_utf16_lossy(&units);
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         match s.as_str() {
+            // An empty screen: the old text has done its work.
+            "\u{c}" => self.tabs[self.at].low = false,
             "\u{8}" => s = "\u{7f}".into(),
             // Ctrl+Backspace takes a word.
             "\u{7f}" => s = "\u{17}".into(),
@@ -894,24 +1069,7 @@ impl Window {
     }
 
     fn paste(&mut self) {
-        let text = unsafe {
-            if OpenClipboard(Some(self.hwnd)).is_err() {
-                return;
-            }
-            let mut s = String::new();
-            if let Ok(h) = GetClipboardData(13) {
-                let m = HGLOBAL(h.0);
-                let p = GlobalLock(m) as *const u16;
-                if !p.is_null() {
-                    let n = GlobalSize(m) / 2;
-                    let all = std::slice::from_raw_parts(p, n);
-                    s = String::from_utf16_lossy(&all[..all.iter().position(|c| *c == 0).unwrap_or(n)]);
-                    let _ = GlobalUnlock(m);
-                }
-            }
-            let _ = CloseClipboard();
-            s
-        };
+        let text = copied(self.hwnd);
         let bracketed = self.tab().mode().contains(TermMode::BRACKETED_PASTE);
         if !text.is_empty() {
             self.send(pasted(&text, bracketed));
@@ -1043,7 +1201,11 @@ impl Window {
         unsafe {
             match h {
                 Hit::Close => self.tabs.clear(),
-                Hit::Minimise => drop(ShowWindowAsync(self.hwnd, SW_MINIMIZE)),
+                Hit::Minimise => {
+                    if !crate::genie::ask(self.hwnd) {
+                        crate::genie::minimise(self.hwnd);
+                    }
+                }
                 Hit::Zoom => drop(ShowWindowAsync(self.hwnd, if IsZoomed(self.hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE })),
                 Hit::New => drop(self.open()),
                 Hit::Tab(i) => self.go(i + self.tabs.len() - self.at),
@@ -1072,6 +1234,7 @@ impl Window {
             self.tab().write(k.repeat(n.unsigned_abs() as usize));
         } else {
             self.tab().term.lock().scroll_display(Scroll::Delta(n));
+            self.tabs[self.at].moved();
             self.dirty = true;
         }
     }
@@ -1319,11 +1482,16 @@ fn made_with(c: &Config) -> String {
     format!("{}|{}|{}", c.terminal_theme, c.terminal_font, c.terminal_shell)
 }
 
+/// A copy for tests must not call or close the one of the real Glide.
+fn ready_mark() -> HANDLE {
+    HANDLE(if crate::rules::testing() { 2 } else { 1 } as _)
+}
+
 fn waiting_ones() -> Vec<HWND> {
     let (mut all, mut last) = (vec![], None);
     unsafe {
         while let Ok(h) = FindWindowExW(None, last, CLASS, None) {
-            if !GetPropW(h, READY).0.is_null() {
+            if GetPropW(h, READY).0 == ready_mark().0 {
                 all.push(h);
             }
             last = Some(h);
@@ -1376,18 +1544,50 @@ pub fn dismiss() {
     }
 }
 
+/// A window from before the computer was restarted.
+pub fn again(id: &str) {
+    let Some(mine) = Mine::take(Some(id)) else { return };
+    match mine.read().filter(|s| !s.tabs.is_empty()) {
+        Some(s) => start(false, Some((mine, s))),
+        None => mine.forget(),
+    }
+}
+
 /// `wait`: be the one that waits.
 pub fn main(wait: bool) {
+    start(wait, None)
+}
+
+fn start(wait: bool, old: Option<(Mine, Saved)>) {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = SetCurrentProcessExplicitAppUserModelID(w!("Glide.Terminal"));
-        match Window::new() {
-            Ok(w) => {
+        let made = Window::new(old.is_none()).and_then(|mut w| {
+            if let Some((mine, s)) = old {
+                w.mine = Some(mine);
+                // Shown first: the shells begin in a window of the right size.
+                let [left, top, right, bottom] = s.place;
+                let show = if s.small { SW_SHOWMINNOACTIVE } else if s.zoomed { SW_SHOWMAXIMIZED } else { SW_SHOWNOACTIVATE };
+                let p = WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                    flags: if s.zoomed { WPF_RESTORETOMAXIMIZED } else { Default::default() },
+                    showCmd: show.0 as u32,
+                    rcNormalPosition: RECT { left, top, right, bottom },
+                    ..Default::default()
+                };
+                let _ = SetWindowPlacement(w.hwnd, &p);
+                w.bring_back(s)?;
+                return Ok((w, true));
+            }
+            Ok((w, false))
+        });
+        match made {
+            Ok((w, shown)) => {
                 let h = w.hwnd;
                 APP.with(|a| *a.borrow_mut() = Some(w));
                 if wait {
-                    let _ = SetPropW(h, READY, Some(HANDLE(1 as _)));
-                } else {
+                    let _ = SetPropW(h, READY, Some(ready_mark()));
+                } else if !shown {
                     let _ = ShowWindow(h, SW_SHOWNORMAL);
                     let _ = SetForegroundWindow(h);
                 }
@@ -1407,6 +1607,28 @@ pub fn main(wait: bool) {
         // and the consoles close with their handles.
         let _ = TerminateProcess(GetCurrentProcess(), 0);
     }
+}
+
+/// The text in the clipboard.
+pub fn copied(owner: HWND) -> String {
+    let mut s = String::new();
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return s;
+        }
+        if let Ok(h) = GetClipboardData(13) {
+            let m = HGLOBAL(h.0);
+            let p = GlobalLock(m) as *const u16;
+            if !p.is_null() {
+                let n = GlobalSize(m) / 2;
+                let all = std::slice::from_raw_parts(p, n);
+                s = String::from_utf16_lossy(&all[..all.iter().position(|c| *c == 0).unwrap_or(n)]);
+                let _ = GlobalUnlock(m);
+            }
+        }
+        let _ = CloseClipboard();
+    }
+    s
 }
 
 #[cfg(test)]

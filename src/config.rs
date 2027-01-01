@@ -22,28 +22,57 @@ pub struct Config {
     pub tell_network: bool,
     /// Colour of what is chosen: 0 blue, purple, pink, red, orange, yellow, green, 7 graphite.
     pub accent: usize,
+    /// Colour of the glass, one of `STYLES` in `views.rs`.
+    pub glass: usize,
+    /// The colours of the wallpaper: dark glass, light glass, accent.
+    pub tone: [u32; 3],
+    /// Music, a timer and what programs tell, in the middle of the menu bar.
+    pub island: bool,
+    /// A message that asks for something gets buttons: remind me, reply.
+    pub suggest: bool,
+    /// The small AI of `brain.rs`, which is fetched when this is turned on.
+    pub small_ai: bool,
+    /// Who a message is from and what is on the to-do list are read aloud.
+    pub speak: bool,
+    /// Speaking to the AI, with the program of `hear.rs`, which is fetched when this is turned on.
+    pub hear: bool,
+    /// Which Claude answers in the chat: sonnet, opus, haiku.
+    pub claude_model: String,
     /// Side of an icon in the dock.
     pub dock_size: f32,
     pub magnify: bool,
     /// The dock comes when the pointer touches the edge below it.
     pub autohide: bool,
+    /// Downloads in the dock: 0 as it fits, 1 fan, 2 grid, 3 list.
+    pub stack_view: u8,
+    /// By 0 the day they came, 1 name, 2 the day they were changed, 3 kind.
+    pub stack_sort: u8,
+    /// In the dock: 0 a pile of the newest, 1 a folder.
+    pub stack_look: u8,
     /// A window that fills the screen has all of it; menu bar and dock come at the edges.
     pub fullscreen: bool,
     /// The top corners of the screen are round, as on a MacBook.
     pub corners: bool,
+    /// Windows pour into the dock.
+    pub genie: bool,
     /// Red, yellow and green at the left of every window, not the buttons of Windows.
     pub lights: bool,
     /// Programs that keep the buttons of Windows.
     pub lights_off: Vec<String>,
     /// Programs that do nothing give their memory back.
     pub nap: bool,
+    /// Once a minute, what is busy; kept for 30 days on this computer.
+    pub remember: bool,
     /// On the desktop.
     pub widget_clock: bool,
     pub widget_calendar: bool,
     pub widget_system: bool,
     pub widget_music: bool,
     pub widget_ai: bool,
+    pub widget_todo: bool,
     pub widgets_left: bool,
+    /// The search box finds files by their names, too.
+    pub find_files: bool,
     /// Where a web search goes; the words are added at the end.
     pub search_url: String,
     /// Apps on the bar, in order. Empty at the first start: taken from the Windows taskbar.
@@ -59,6 +88,8 @@ pub struct Config {
     pub terminal_font: f32,
     /// One is started ahead of time and waits, so it opens at once. Linux stays awake for it.
     pub terminal_ready: bool,
+    /// Its windows come back after a restart, with their folders and their text.
+    pub terminal_again: bool,
     /// What it runs. Empty: Linux if there is one, PowerShell otherwise. Or a line such as
     /// `wsl.exe -d GlideLight --cd ~`.
     pub terminal_shell: String,
@@ -77,20 +108,35 @@ impl Default for Config {
             show_network: true,
             tell_network: true,
             accent: 0,
+            glass: crate::views::LIQUID,
+            tone: crate::lens::PLAIN,
+            island: true,
+            suggest: true,
+            small_ai: false,
+            speak: false,
+            hear: false,
+            claude_model: "sonnet".into(),
             dock_size: 44.0,
             magnify: true,
             autohide: false,
+            stack_view: 0,
+            stack_sort: 0,
+            stack_look: 0,
             fullscreen: true,
             corners: true,
+            genie: true,
             lights: true,
             lights_off: vec![],
             nap: true,
+            remember: true,
             widget_clock: true,
             widget_calendar: true,
             widget_system: true,
             widget_music: true,
             widget_ai: true,
+            widget_todo: true,
             widgets_left: false,
+            find_files: true,
             search_url: "https://www.google.com/search?q=".into(),
             pins: vec![],
             terminal_added: false,
@@ -99,6 +145,7 @@ impl Default for Config {
             terminal_theme: "Clear Dark".into(),
             terminal_font: 15.0,
             terminal_ready: true,
+            terminal_again: true,
             terminal_shell: String::new(),
             uses: BTreeMap::new(),
         }
@@ -106,7 +153,9 @@ impl Default for Config {
 }
 
 pub fn dir() -> PathBuf {
-    let d = std::env::var_os("GLIDE_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Glide"));
+    // The tests of the program must not read or change what the user has.
+    let own = || if cfg!(test) { std::env::temp_dir().join("glide-unit-tests") } else { crate::rules::real_home() };
+    let d = std::env::var_os("GLIDE_HOME").map(PathBuf::from).unwrap_or_else(own);
     let _ = std::fs::create_dir_all(&d);
     d
 }

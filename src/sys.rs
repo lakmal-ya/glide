@@ -196,6 +196,21 @@ pub fn read_design_capacity() {
     });
 }
 
+/// Everything in memory goes to the disk and the computer goes off. False: Windows does not do that here.
+pub fn hibernate() -> bool {
+    let mut c = SYSTEM_POWER_CAPABILITIES::default();
+    if !unsafe { GetPwrCapabilities(&mut c) } || !c.SystemS4 || !c.HiberFilePresent {
+        return false;
+    }
+    // A copy for tests must not switch the computer off.
+    if crate::rules::testing() {
+        return true;
+    }
+    use std::os::windows::process::CommandExt;
+    // The tool of Windows needs no rights of ours.
+    std::process::Command::new("shutdown.exe").arg("/h").creation_flags(0x0800_0000).status().is_ok_and(|s| s.success())
+}
+
 #[cfg(test)]
 mod tests {
     use super::minutes;

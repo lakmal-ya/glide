@@ -17,6 +17,7 @@ pub enum Hot {
     VolumeUp,
     VolumeDown,
     Mute,
+    Tasks,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,6 +88,17 @@ impl Machine {
         let again = matches!(hot, Hot::VolumeUp | Hot::VolumeDown);
         (Verdict::Eat, (!repeat || again).then_some(hot))
     }
+
+    /// Ctrl+Shift+Esc is pressed: ours, and Windows does not hear of it.
+    fn tasks(&mut self) -> Option<Hot> {
+        self.alone = false;
+        let vk = VK_ESCAPE.0;
+        if self.eaten.contains(&vk) {
+            return None;
+        }
+        self.eaten.push(vk);
+        Some(Hot::Tasks)
+    }
 }
 
 /// Off: every key goes where it always went.
@@ -131,9 +143,13 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let win = held(VK_LWIN) || held(VK_RWIN);
             let plain = !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT);
             let vk = k.vkCode as u16;
-            let (verdict, hot) = MACHINE.with(|m| m.borrow_mut().key(vk, down, win, plain));
-            if let Some(h) = hot {
-                post(Msg::Hot(h));
+            let tasks = down && vk == VK_ESCAPE.0 && held(VK_CONTROL) && held(VK_SHIFT) && !held(VK_MENU) && !win;
+            let (verdict, hot) = MACHINE.with(|m| if tasks { (Verdict::Eat, m.borrow_mut().tasks()) } else { m.borrow_mut().key(vk, down, win, plain) });
+            match hot {
+                // Straight from here: the rest of Glide may be what does not answer.
+                Some(Hot::Tasks) => crate::tasks::call(),
+                Some(h) => post(Msg::Hot(h)),
+                None => {}
             }
             match verdict {
                 Verdict::Pass => {}
@@ -209,6 +225,18 @@ mod tests {
         let mut m = Machine::default();
         m.key(LWIN, true, false, true);
         assert_eq!(m.key(A, true, false, true), (Verdict::Pass, None));
+    }
+    #[test]
+    fn ctrl_shift_esc_opens_one_window_and_is_taken_whole() {
+        let mut m = Machine::default();
+        let esc = VK_ESCAPE.0;
+        assert_eq!(m.tasks(), Some(Hot::Tasks));
+        assert_eq!(m.tasks(), None); // held down
+        assert_eq!(m.key(esc, false, false, false), (Verdict::Eat, None));
+        // Esc alone and Ctrl+Esc stay where they were.
+        assert_eq!(m.key(esc, true, false, true), (Verdict::Pass, None));
+        assert_eq!(m.key(esc, false, false, true), (Verdict::Pass, None));
+        assert_eq!(m.key(esc, true, false, false), (Verdict::Pass, None));
     }
     #[test]
     fn volume_repeats() {

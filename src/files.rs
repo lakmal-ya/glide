@@ -292,7 +292,7 @@ fn places() -> Vec<Place> {
 }
 
 /// Menus, scroll bars and the view follow the dark mode of Windows only if asked by number.
-fn allow_dark(h: Option<HWND>) {
+pub fn allow_dark(h: Option<HWND>) {
     unsafe {
         let Ok(m) = LoadLibraryW(w!("uxtheme.dll")) else { return };
         let get = |n: usize| GetProcAddress(m, PCSTR(n as _));
@@ -451,7 +451,7 @@ impl Window {
             let mut w = Window {
                 hwnd,
                 gfx,
-                theme: Theme::new(true, true, 0),
+                theme: Theme::new(true, true, crate::views::ACCENTS[0]),
                 dark: true,
                 scale,
                 layer,
@@ -493,7 +493,8 @@ impl Window {
     fn read_theme(&mut self) {
         self.dark = registry(PERSONAL, w!("AppsUseLightTheme")) != Some(1);
         let clear = registry(PERSONAL, w!("EnableTransparency")) != Some(0);
-        self.theme = Theme::new(self.dark, clear, Config::load().accent);
+        let c = Config::load();
+        self.theme = Theme::of(&c, self.dark, clear);
         let _ = self.tint_brush.SetColor(self.theme.tint.ui());
         let _ = self.page_brush.SetColor(Rgba::hex(if self.dark { 0x191919 } else { 0xffffff }).ui());
         let on = BOOL(self.dark as i32);
@@ -592,6 +593,14 @@ impl Window {
         }
     }
 
+    /// The path of what is selected, the first if there are more. Things that are no files have none.
+    fn selected(&self) -> Option<String> {
+        unsafe {
+            let all = self.folder_view()?.GetSelection(false).ok()?;
+            name(&all.GetItemAt(0).ok()?, SIGDN_FILESYSPATH)
+        }
+    }
+
     fn counted(&mut self) {
         if let Some(v) = self.folder_view() {
             let n = |w| unsafe { v.ItemCount(w) }.unwrap_or(0);
@@ -622,9 +631,11 @@ impl Window {
             Hit::Close => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
-            Hit::Minimise => unsafe {
-                let _ = ShowWindowAsync(self.hwnd, SW_MINIMIZE);
-            },
+            Hit::Minimise => {
+                if !crate::genie::ask(self.hwnd) {
+                    crate::genie::minimise(self.hwnd);
+                }
+            }
             Hit::Zoom => unsafe {
                 let _ = ShowWindowAsync(self.hwnd, if IsZoomed(self.hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
             },
@@ -746,6 +757,10 @@ impl Window {
             Ev::Focus(on) => {
                 self.active = on;
                 self.dirty = true;
+                // Windows gives them to the frame, where Space and the arrows do nothing.
+                if on && !self.typing {
+                    self.give_keys();
+                }
             }
             Ev::Theme => self.read_theme(),
             Ev::Went(p) => self.went(p),
@@ -904,6 +919,39 @@ fn mode(icons: bool) -> FOLDERVIEWMODE {
     if icons { FVM_ICON } else { FVM_DETAILS }
 }
 
+/// Space shows what is in the selected file, space or Esc ends that. True: it was meant for us.
+fn peek_key(m: &MSG, own: HWND) -> bool {
+    let k = VIRTUAL_KEY(m.wParam.0 as u16);
+    if m.message != WM_KEYDOWN || ![VK_SPACE, VK_ESCAPE].contains(&k) || m.hwnd == own {
+        return false;
+    }
+    let held = [VK_CONTROL, VK_SHIFT, VK_MENU].iter().any(|k| unsafe { GetKeyState(k.0 as i32) } < 0);
+    // A name is being typed.
+    let mut class = [0u16; 16];
+    let n = unsafe { GetClassNameW(m.hwnd, &mut class) } as usize;
+    if held || String::from_utf16_lossy(&class[..n]).eq_ignore_ascii_case("edit") {
+        return false;
+    }
+    if crate::peek::shown() {
+        // Not again and again while the key is held.
+        if m.lParam.0 >> 30 & 1 == 0 {
+            crate::peek::close();
+        }
+        return true;
+    }
+    k == VK_SPACE && peek()
+}
+
+/// Shows what is selected now. False: nothing is.
+fn peek() -> bool {
+    APP.with(|a| {
+        let Ok(a) = a.try_borrow() else { return false };
+        let Some((w, path)) = a.as_ref().and_then(|w| Some((w, w.selected()?))) else { return false };
+        crate::peek::show(&w.gfx, w.hwnd, Theme::of(&Config::load(), w.dark, false), w.dark, path);
+        true
+    })
+}
+
 /// Keys that are ours wherever the keyboard is. True: it was one.
 fn shortcut(m: &MSG) -> bool {
     if ![WM_KEYDOWN, WM_SYSKEYDOWN].contains(&m.message) {
@@ -968,7 +1016,7 @@ pub fn main(path: Option<&str>) {
         let keys: Option<IInputObject> = view.cast().ok();
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
-            if shortcut(&m) {
+            if peek_key(&m, h) || shortcut(&m) {
                 continue;
             }
             // Copy, paste, rename and so on, unless something is typed into the search field.
@@ -978,8 +1026,16 @@ pub fn main(path: Option<&str>) {
             }
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);
+            // The preview goes along with the arrows and the mouse.
+            if crate::peek::shown() && [WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_TIMER].contains(&m.message) {
+                peek();
+            }
         }
+        crate::peek::close();
         let _ = view.Destroy();
+        // Taken apart by the end of the process: what it is made of is in the hands of Windows by then,
+        // and to let go of it that late ended in a crash.
+        std::mem::forget(APP.with(|a| a.borrow_mut().take()));
     }
 }
 
