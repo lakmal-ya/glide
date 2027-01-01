@@ -21,12 +21,13 @@ pub struct User {
 pub struct Starter {
     pub name: String,
     pub on: bool,
-    at: At,
+    /// A program may be there more than once, as Teams is.
+    at: Vec<At>,
 }
 
 #[cfg(test)]
 pub fn invented(name: &str, on: bool) -> Starter {
-    Starter { name: name.into(), on, at: At::Task(String::new()) }
+    Starter { name: name.into(), on, at: vec![At::Task(String::new())] }
 }
 
 /// Where Windows keeps whether it may start; Task Manager writes the same.
@@ -229,6 +230,21 @@ fn package(name: &str) -> String {
     }
 }
 
+/// One switch for one program, however often it is there: on if anything of it starts.
+fn together(all: Vec<Starter>) -> Vec<Starter> {
+    let mut out: Vec<Starter> = vec![];
+    for s in all {
+        match out.iter_mut().find(|o| o.name.eq_ignore_ascii_case(&s.name)) {
+            Some(o) => {
+                o.on |= s.on;
+                o.at.extend(s.at);
+            }
+            None => out.push(s),
+        }
+    }
+    out
+}
+
 fn starters() -> Vec<Starter> {
     let mut out = vec![];
     // Only what is there for this user alone; the rest would need an administrator.
@@ -236,7 +252,7 @@ fn starters() -> Vec<Starter> {
         let ok = Key::open(&format!("{APPROVED}\\Run"), KEY_READ);
         for n in run.names(false).into_iter().filter(|n| n != "Glide") {
             let on = ok.as_ref().and_then(|k| k.value(&n)).is_none_or(|v| v[0] & 1 == 0);
-            out.push(Starter { name: plain(&n), on, at: At::Run("Run", n) });
+            out.push(Starter { name: plain(&n), on, at: vec![At::Run("Run", n)] });
         }
     }
     let folder = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Microsoft\\Windows\\Start Menu\\Programs\\Startup");
@@ -245,7 +261,7 @@ fn starters() -> Vec<Starter> {
         let n = f.file_name().to_string_lossy().into_owned();
         if !n.eq_ignore_ascii_case("desktop.ini") {
             let on = ok.as_ref().and_then(|k| k.value(&n)).is_none_or(|v| v[0] & 1 == 0);
-            out.push(Starter { name: plain(&n), on, at: At::Run("StartupFolder", n) });
+            out.push(Starter { name: plain(&n), on, at: vec![At::Run("StartupFolder", n)] });
         }
     }
     if let Some(all) = Key::open(PACKAGES, KEY_READ) {
@@ -256,12 +272,12 @@ fn starters() -> Vec<Starter> {
                 // 0 off, 1 off because the user said so, 2 on; higher is not for us to decide.
                 if let Some(v) = Key::open(&task, KEY_READ).and_then(|k| k.value("State")).filter(|v| v[0] <= 2) {
                     let name = package(&p);
-                    // Teams is there twice, and both have to be off.
-                    out.push(Starter { name, on: v[0] == 2, at: At::Task(task) });
+                    out.push(Starter { name, on: v[0] == 2, at: vec![At::Task(task)] });
                 }
             }
         }
     }
+    let mut out = together(out);
     out.sort_by_key(|s| (!s.on, s.name.to_lowercase()));
     out.truncate(11);
     out
@@ -294,8 +310,12 @@ fn approval(on: bool, now: u64) -> [u8; 12] {
     v
 }
 
+/// Everything of it; false if Windows did not allow one.
 pub fn set(s: &Starter, on: bool) -> bool {
-    match &s.at {
+    s.at.iter().fold(true, |ok, at| set_one(at, on) && ok)
+}
+fn set_one(at: &At, on: bool) -> bool {
+    match at {
         At::Run(kind, name) => {
             let t = unsafe { GetSystemTimeAsFileTime() };
             let v = approval(on, (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64);
@@ -340,6 +360,26 @@ pub fn stop_linux() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 2027-01: Teams had two switches, and both had to be off.
+    #[test]
+    fn one_switch_for_one_program() {
+        let s = |name: &str, on, at| Starter { name: name.into(), on, at: vec![at] };
+        let (run, task) = (At::Run("Run", "Teams".into()), At::Task("a".into()));
+        let all = together(vec![s("Teams", false, run.clone()), s("Firefox", false, At::Task("b".into())), s("teams", true, task.clone())]);
+        assert_eq!(all.iter().map(|s| (s.name.as_str(), s.on)).collect::<Vec<_>>(), [("Teams", true), ("Firefox", false)]);
+        assert_eq!(all[0].at, [run, task]);
+    }
+    #[test]
+    #[ignore = "looks at this laptop"]
+    fn no_name_twice_here() {
+        let mut n: Vec<String> = starters().into_iter().map(|s| format!("{} {} ({})", s.name, s.on, s.at.len())).collect();
+        println!("{}", n.join("\n"));
+        n.iter_mut().for_each(|t| *t = t.split(" true").next().unwrap().split(" false").next().unwrap().to_lowercase());
+        let all = n.len();
+        n.sort();
+        n.dedup();
+        assert_eq!(all, n.len());
+    }
     #[test]
     fn the_light_linux_lives_on() {
         let l = |n: &str, vm| (n.to_string(), vm);
