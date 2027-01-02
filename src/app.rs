@@ -91,6 +91,9 @@ pub enum Msg {
     /// How the microphone is doing; what was said, or why there is nothing.
     Ear(u32, crate::hear::Now),
     Heard(u32, std::result::Result<String, String>),
+    /// The weather of a place, and towns for the question with this number.
+    Weather([f32; 2], std::result::Result<Box<crate::weather::Weather>, String>),
+    Towns(u32, std::result::Result<Vec<crate::weather::Town>, String>),
     /// The wallpaper behind the dock and behind the widgets; empty if it cannot be told.
     Wall(Vec<std::sync::Arc<crate::lens::Part>>),
     /// The colours of it.
@@ -135,6 +138,7 @@ enum Ev {
     Blur,
     Shell(u32, isize),
     Tick,
+    Live,
     Hover,
     ToastOver,
     NoticeOver,
@@ -186,6 +190,8 @@ const NOTICE: usize = 6;
 const FLASH: usize = 7;
 /// The dock came up for a window that pours into it, and may go again.
 const LIFT: usize = 8;
+/// The live wallpaper moves on.
+const LIVE: usize = 9;
 const CHARGER: GUID = GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548);
 const PANEL_BRIGHTNESS: GUID = GUID::from_u128(0xaded5e82_b909_4619_9949_f5d71dac0bcb);
 
@@ -205,6 +211,7 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         WM_KEYDOWN => Ev::Key(w.0 as u16),
         WM_ACTIVATE if w.0 as u16 == 0 => Ev::Blur,
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_TIMER if w.0 == LIVE => Ev::Live,
         WM_TIMER if w.0 == TICK => Ev::Tick,
         WM_TIMER if w.0 == TOAST => Ev::ToastOver,
         WM_TIMER if w.0 == NOTICE => Ev::NoticeOver,
@@ -308,6 +315,7 @@ pub enum Panel {
     Activity,
     Network,
     Chat,
+    Weather,
     Downloads,
     /// A menu of the program in front; a line of it that has a menu of its own.
     Bar(usize, Option<usize>),
@@ -449,6 +457,12 @@ pub struct State {
     /// All of the text in the field is selected.
     pub picked: bool,
     pub chat: crate::chat::Talk,
+    pub weather: Option<Box<crate::weather::Weather>>,
+    /// What went wrong with it; the towns to choose from, and the name being typed.
+    pub weather_note: String,
+    pub towns: Vec<crate::weather::Town>,
+    pub town_draft: String,
+    pub town_width: f32,
     pub ear: crate::hear::Now,
     /// What went wrong with it.
     pub ear_note: String,
@@ -538,6 +552,11 @@ impl State {
             draft_width: 0.0,
             picked: false,
             chat: Default::default(),
+            weather: None,
+            weather_note: String::new(),
+            towns: vec![],
+            town_draft: String::new(),
+            town_width: 0.0,
             ear: Default::default(),
             ear_note: String::new(),
             read_out: None,
@@ -640,7 +659,7 @@ const PAGES: [(&str, &str); 12] = [
 ];
 
 /// Pages of Glide, and words somebody may look for them with.
-const OWN: [(&str, &str, Act); 13] = [
+const OWN: [(&str, &str, Act); 15] = [
     ("Shut Down and Keep Apps", "hibernate power off resume session", Act::Keep),
     ("Remove Apps", "uninstall delete programs bloatware copilot unused installed space", Act::Remove),
     ("Activity Monitor", "task manager processes force quit kill cpu history locked file", Act::Tasks),
@@ -651,6 +670,8 @@ const OWN: [(&str, &str, Act); 13] = [
     ("Ask the AI", "chat assistant talk question claude", Act::Chat),
     ("Talk to the AI", "speak voice microphone dictate say", Act::Talk),
     ("Mute or Unmute the Voice", "silent quiet read aloud speak sound", Act::Set(Opt::Speak)),
+    ("Weather and What to Wear", "rain umbrella snow temperature forecast town clothes", Act::Weather),
+    ("Live Wallpaper", "animated moving background desktop rain snow stars", Act::Weather),
     ("AI Tokens", "claude usage cost", Act::Activity),
     ("Control Centre", "brightness volume bluetooth wifi", Act::Quick),
     ("Glide Settings", "dock widgets corners accent gestures", Act::Settings),
@@ -880,6 +901,12 @@ pub struct App {
     /// It is out because a window goes into it or comes out of it.
     lifted: bool,
     board: Option<Board>,
+    living: Option<crate::live::Live>,
+    live_pace: Option<u32>,
+    /// When the weather is asked for again, and which rain was spoken of.
+    sky_due: Instant,
+    sky_said: i64,
+    town_nr: u32,
     over: Option<Expose>,
     watcher: Sender<Cmd>,
     /// Somebody sees the numbers of the network.
@@ -956,6 +983,7 @@ pub fn draw(ui: &mut Ui, i: usize, size: (f32, f32)) {
         (_, Some(Panel::Home)) => ui.home(),
         (_, Some(Panel::Start)) => ui.start(size.0),
         (_, Some(Panel::Chat)) => ui.chat(),
+        (_, Some(Panel::Weather)) => ui.weather(),
         (_, Some(Panel::Menu(k))) => ui.menu(k, size.0),
         (_, Some(Panel::Quick)) => ui.quick(size.0),
         (_, Some(Panel::System)) => ui.system(size.0),
@@ -1067,6 +1095,11 @@ impl App {
                 dock_up: false,
                 lifted: false,
                 board: None,
+                living: None,
+                live_pace: None,
+                sky_due: Instant::now(),
+                sky_said: 0,
+                town_nr: 0,
                 over: None,
                 watcher: crate::watch::start(),
                 looks: false,
@@ -1150,6 +1183,7 @@ impl App {
                 Ok("home") => app.st.panel = Some(Panel::Home),
                 Ok("start") => app.st.panel = Some(Panel::Start),
                 Ok("chat") => app.st.panel = Some(Panel::Chat),
+                Ok("weather") => app.st.panel = Some(Panel::Weather),
                 Ok("settings") => app.st.panel = Some(Panel::Settings),
                 Ok("memory") => app.act(Act::Memory),
                 Ok("calm") => app.act(Act::Calm),
@@ -1229,6 +1263,7 @@ impl App {
         self.over = None;
         self.pages = None;
         self.board = None;
+        self.living = None;
         self.strip = None;
         self.top = None;
         crate::term::dismiss();
@@ -1685,7 +1720,7 @@ impl App {
                 Some(Panel::Home | Panel::Quick) => (w - pw - 9.0, below),
                 Some(Panel::System) => (8.0, below),
                 Some(Panel::Bar(..)) => (self.menu_x, BAR + 3.0),
-                Some(Panel::Settings | Panel::Memory | Panel::Calm | Panel::Activity | Panel::Network | Panel::Chat) => ((w - pw) / 2.0, ((full - ph) * 0.42).max(below)),
+                Some(Panel::Settings | Panel::Memory | Panel::Calm | Panel::Activity | Panel::Network | Panel::Chat | Panel::Weather) => ((w - pw) / 2.0, ((full - ph) * 0.42).max(below)),
                 Some(Panel::Start) => ((w - pw) / 2.0, (full * 0.17).max(below)),
                 Some(Panel::Menu(_)) if self.st.menu_from_bar => (46.0, below),
                 Some(Panel::Downloads) if fan => (self.menu_x - views::FAN_AT, rest_y - ph - 8.0),
@@ -1803,6 +1838,7 @@ impl App {
             if let Some(b) = &mut self.board {
                 b.forget(&self.gfx);
             }
+            self.living = None;
             self.set_corners();
             if let Some(o) = &mut self.over {
                 o.forget(&self.gfx);
@@ -2137,6 +2173,11 @@ impl App {
         } else if let Some(b) = self.board.as_ref().filter(|_| !self.covered || !was) {
             b.sink();
         }
+        self.live();
+        // Once more: a live wallpaper that has just come may lie above them.
+        if let Some(b) = self.board.as_ref().filter(|_| self.living.is_some() && !self.covered) {
+            b.sink();
+        }
         let hide = full && self.st.panel.is_none();
         if hide != self.hidden {
             self.hidden = hide;
@@ -2247,6 +2288,34 @@ impl App {
                 }
                 self.kept.insert(h, *k);
             }
+            Msg::Weather(at, got) => {
+                // Of a town that is not the chosen one any more.
+                if self.st.cfg.weather_at != Some(at) {
+                    return;
+                }
+                self.sky_due = Instant::now() + if got.is_ok() { crate::weather::OFTEN } else { crate::weather::AGAIN };
+                match got {
+                    Ok(w) => {
+                        self.st.weather = Some(w);
+                        self.st.weather_note.clear();
+                    }
+                    Err(e) => self.st.weather_note = e,
+                }
+                self.sky_changed();
+                self.live();
+            }
+            Msg::Towns(nr, got) if nr == self.town_nr => {
+                match got {
+                    Ok(t) if t.is_empty() => self.st.weather_note = "No town with this name was found".into(),
+                    Ok(t) => {
+                        self.st.weather_note.clear();
+                        self.st.towns = t;
+                    }
+                    Err(e) => self.st.weather_note = e,
+                }
+                self.sky_changed();
+            }
+            Msg::Towns(..) => {}
             Msg::Wall(w) => {
                 self.wall = w;
                 self.look_behind();
@@ -2507,12 +2576,13 @@ impl App {
             self.dirty[ISLAND] |= self.st.isle_open;
         }
         self.remind();
+        self.look_at_sky();
         let time = local_time(false);
         if time != self.st.time {
             self.st.time = time;
             self.st.date = local_time(true);
             self.st.clock = hands();
-            self.board_changed(&[widgets::CLOCK, widgets::CALENDAR, widgets::TODO]);
+            self.board_changed(&[widgets::CLOCK, widgets::CALENDAR, widgets::TODO, widgets::WEATHER]);
             let now = today();
             if self.st.day == self.st.today {
                 self.st.day = now;
@@ -2676,6 +2746,7 @@ impl App {
                 }
             }
             Ev::Tick => self.tick(),
+            Ev::Live => self.living.iter_mut().for_each(crate::live::Live::step),
             Ev::Hover => self.rested(),
             Ev::Settle => {
                 self.settling = self.settling.saturating_sub(1);
@@ -2899,7 +2970,11 @@ impl App {
     /// Beside the taskbar the touchpad stays with Windows.
     fn set_gestures(&mut self) {
         let on = self.replace && self.guarded && self.st.cfg.gestures;
+        touch::smart(on && self.st.cfg.smart_zoom);
         touch::listen(on);
+        if !on {
+            crate::zoom::set(false);
+        }
         if !on {
             touch::restore(true);
         } else if !touch::take() {
@@ -2907,7 +2982,34 @@ impl App {
         }
     }
 
+    /// Two fingers turn: the picture in Quick Look, or a PDF in Edge, which has keys for it.
+    fn turn(&self, clockwise: bool) {
+        unsafe {
+            if let Ok(h) = FindWindowW(crate::peek::CLASS, None) {
+                if IsWindowVisible(h).as_bool() {
+                    let _ = PostMessageW(Some(h), crate::peek::TURN, WPARAM(clockwise as usize), LPARAM(0));
+                    return;
+                }
+            }
+            let front = GetForegroundWindow();
+            let mut title = [0u16; 512];
+            let n = GetWindowTextW(front, &mut title) as usize;
+            let pdf = String::from_utf16_lossy(&title[..n]).to_lowercase().contains(".pdf");
+            if pdf && apps::program(front).to_lowercase().ends_with("\\msedge.exe") {
+                let k = if clockwise { VK_OEM_6 } else { VK_OEM_4 };
+                keys::press(&[(VK_LCONTROL, true), (k, true), (k, false), (VK_LCONTROL, false)]);
+            }
+        }
+    }
+
     fn gesture(&mut self, g: Gesture) {
+        // Large: whatever the fingers do, it leads back.
+        if crate::zoom::on() {
+            return crate::zoom::set(false);
+        }
+        if let Gesture::Turn(clockwise) = g {
+            return self.turn(clockwise);
+        }
         if self.over.as_ref().is_some_and(|o| !o.leaving()) {
             return self.end_expose(None);
         }
@@ -2930,7 +3032,8 @@ impl App {
             Gesture::Spread => self.sweep(),
             Gesture::Edge | Gesture::Tap4 => self.toggle(Panel::Home),
             Gesture::Tap3 => self.toggle(Panel::Start),
-            Gesture::Slide(_) | Gesture::SlideEnd(_) => {}
+            Gesture::Twice => crate::zoom::set(true),
+            Gesture::Slide(_) | Gesture::SlideEnd(_) | Gesture::Turn(_) => {}
         }
     }
 
@@ -3352,6 +3455,98 @@ impl App {
         }
     }
 
+    fn sky_changed(&mut self) {
+        self.board_changed(&[widgets::WEATHER]);
+        self.dirty[PANEL] |= self.st.panel == Some(Panel::Weather);
+    }
+
+    /// Asks for the weather when it is time, if anything shows it, and says once that rain is near.
+    fn look_at_sky(&mut self) {
+        let c = &self.st.cfg;
+        let Some(at) = c.weather_at.filter(|_| !crate::demo::on()) else { return };
+        if !(c.widget_weather || c.live == crate::live::WEATHER || self.st.panel == Some(Panel::Weather)) {
+            return;
+        }
+        if Instant::now() >= self.sky_due {
+            // If no answer comes at all.
+            self.sky_due = Instant::now() + crate::weather::AGAIN;
+            crate::weather::ask(at);
+        }
+        if !c.widget_weather || self.st.panel.is_some() || self.hidden || self.st.toast.is_some() {
+            return;
+        }
+        let says = self.st.weather.as_ref().and_then(|w| w.warning(crate::ai::now(), time_text));
+        // The same rain is not news when the hour moves a little.
+        if let Some((from, text)) = says.filter(|(from, _)| from - self.sky_said > 4 * 3600) {
+            if !crate::notify::quiet() && !crate::notify::away() {
+                self.sky_said = from;
+                self.say(0xE753, text, None, None, 12_000);
+            }
+        }
+    }
+
+    fn town_typed(&mut self) {
+        self.st.picked &= !self.st.town_draft.is_empty();
+        self.st.town_width = self.gfx.text_width(&self.st.town_draft, 14.0, 400);
+        self.st.towns.clear();
+        self.st.weather_note.clear();
+        // An answer to what was there before does not count.
+        self.town_nr += 1;
+        self.dirty[PANEL] = true;
+    }
+
+    /// Enter: looks for the name, or takes the first one that was found.
+    fn town_enter(&mut self) {
+        if !self.st.towns.is_empty() {
+            self.town(0);
+        } else if !self.st.town_draft.trim().is_empty() {
+            self.town_nr += 1;
+            crate::weather::find(self.st.town_draft.clone(), self.town_nr);
+        }
+    }
+
+    fn town(&mut self, i: usize) {
+        let Some(t) = self.st.towns.get(i).cloned() else { return };
+        (self.st.cfg.weather_town, self.st.cfg.weather_at) = (t.name, Some(t.at));
+        self.st.cfg.save();
+        self.st.town_draft.clear();
+        self.town_typed();
+        self.st.weather = None;
+        (self.sky_due, self.sky_said) = (Instant::now(), 0);
+        self.look_at_sky();
+        self.sky_changed();
+        self.live();
+    }
+
+    /// The live wallpaper, if somebody can see it and the laptop is plugged in.
+    fn live(&mut self) {
+        let now = crate::ai::now();
+        let sky = self.st.weather.as_ref().filter(|w| !w.stale(now)).map(|w| (w.code, w.day));
+        let b = &self.st.battery;
+        let rests = self.calm || self.covered || self.hidden || (b.present && !b.plugged) || crate::demo::on() || crate::notify::away() || self.st.wins.iter().any(|w| unsafe { IsZoomed(hwnd(w.hwnd)).as_bool() && !IsIconic(hwnd(w.hwnd)).as_bool() });
+        // For looking at it while other windows are open.
+        let rests = rests && !(rules::testing() && std::env::var("GLIDE_SHOW").is_ok_and(|v| v == "live"));
+        let want = crate::live::scene(self.st.cfg.live, sky).filter(|_| !rests);
+        if want.is_some() && self.living.is_none() {
+            self.living = crate::live::Live::new(&self.gfx).ok();
+        }
+        if let Some(l) = &mut self.living {
+            if l.show(&self.gfx, want, self.screen, self.scale).is_err() || (want.is_none() && l.empty()) {
+                self.living = None;
+            }
+        }
+        let pace = self.living.as_ref().and_then(crate::live::Live::pace);
+        if pace != self.live_pace {
+            self.live_pace = pace;
+            unsafe {
+                match pace {
+                    Some(ms) => drop(SetTimer(Some(self.input), LIVE, ms, None)),
+                    None => drop(KillTimer(Some(self.input), LIVE)),
+                }
+            }
+        }
+    }
+
     /// Not while somebody is away, in a film, does not want to be disturbed or is speaking.
     fn aloud(&self, text: &str) {
         if self.st.cfg.speak && self.st.ear == crate::hear::Now::Idle && !crate::notify::quiet() && !crate::notify::away() {
@@ -3477,6 +3672,7 @@ impl App {
             Some(Panel::Home) if c == ' ' && st.draft.is_empty() => return,
             Some(Panel::Home) => (&mut st.draft, 200),
             Some(Panel::Chat) => (&mut st.chat.draft, 8000),
+            Some(Panel::Weather) => (&mut st.town_draft, 80),
             Some(Panel::Start) => (&mut st.query, 1000),
             _ => return,
         };
@@ -3487,6 +3683,7 @@ impl App {
         if did.changed {
             match self.st.panel {
                 Some(Panel::Home) => self.drafted(),
+                Some(Panel::Weather) => self.town_typed(),
                 Some(Panel::Chat) => {
                     self.st.ear_note.clear();
                     self.st.armed = None;
@@ -3504,11 +3701,16 @@ impl App {
                 self.st.draft.clear();
                 return self.drafted();
             }
+            if self.st.panel == Some(Panel::Weather) && !self.st.town_draft.is_empty() {
+                self.st.town_draft.clear();
+                return self.town_typed();
+            }
             return self.close(true);
         }
         match self.st.panel {
             Some(Panel::Home) if k == VK_SPACE && self.st.draft.is_empty() => self.act(Act::Toggle),
             Some(Panel::Home) if k == VK_RETURN => self.write_down(),
+            Some(Panel::Weather) if k == VK_RETURN => self.town_enter(),
             Some(Panel::Chat) if k == VK_RETURN && matches!(self.st.ear, crate::hear::Now::Listening(_)) => crate::hear::enough(),
             Some(Panel::Chat) if k == VK_RETURN && !self.st.chat.busy => self.chat_send(),
             Some(Panel::Chat) if k == VK_UP || k == VK_PRIOR => self.event(Ev::Wheel(1.0)),
@@ -3681,6 +3883,7 @@ impl App {
                 self.refresh_windows();
             }
             After::Widgets => self.set_board(),
+            After::Live => self.live(),
             After::Folder => self.stack_to(vec![]),
             After::Theme => self.read_theme(),
             After::Glass => {
@@ -3760,6 +3963,13 @@ impl App {
                 self.next_notice()
             }
             Act::IsleReply => self.act(Act::Isle),
+            Act::Weather => {
+                if self.st.panel != Some(Panel::Weather) {
+                    self.open(Panel::Weather);
+                    self.look_at_sky();
+                }
+            }
+            Act::Town(i) => self.town(i),
             Act::Chat => {
                 // The small one if it is there.
                 if self.st.chat.all.is_empty() && !self.st.cfg.small_ai && crate::chat::claude().is_some() {

@@ -27,6 +27,18 @@ pub struct Image {
 }
 
 impl Image {
+    /// A quarter of a turn.
+    pub fn turned(&self, clockwise: bool) -> Image {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let mut px = Vec::with_capacity(self.px.len());
+        for y in 0..w {
+            for x in 0..h {
+                let (i, j) = if clockwise { (y, h - 1 - x) } else { (w - 1 - y, x) };
+                px.extend_from_slice(&self.px[(j * w + i) * 4..][..4]);
+            }
+        }
+        Image { w: self.h, h: self.w, px: Arc::new(px), shape: self.shape }
+    }
     /// The colour it is remembered by, bright enough to stand on black.
     pub fn glow(&self) -> [f32; 3] {
         let (mut sum, mut all) = ([0.0f32; 3], 0.0f32);

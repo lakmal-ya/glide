@@ -17,12 +17,14 @@ pub const SYSTEM: usize = 2;
 pub const MUSIC: usize = 3;
 pub const AI: usize = 4;
 pub const TODO: usize = 5;
-pub const COUNT: usize = 6;
+pub const WEATHER: usize = 6;
+pub const COUNT: usize = 7;
 const GAP: f32 = 16.0;
 const EDGE: f32 = 22.0;
 pub const SMALL: f32 = 164.0;
 pub const WIDE: f32 = 2.0 * SMALL + GAP;
 const LOW: f32 = 104.0;
+pub const SKY: f32 = 126.0;
 /// Lines of things to do.
 pub const LINES: usize = 5;
 
@@ -53,9 +55,13 @@ pub fn places(on: [bool; COUNT], things: usize) -> [Option<Rect>; COUNT] {
     if x > 0.0 {
         y += SMALL + GAP;
     }
-    for i in [TODO, SYSTEM, AI, MUSIC] {
+    for i in [WEATHER, TODO, SYSTEM, AI, MUSIC] {
         if on[i] {
-            let h = if i == TODO { todo_height(things) } else { LOW };
+            let h = match i {
+                TODO => todo_height(things),
+                WEATHER => SKY,
+                _ => LOW,
+            };
             out[i] = Some(rect(EDGE, EDGE + y, WIDE, h));
             y += h + GAP;
         }
@@ -65,7 +71,7 @@ pub fn places(on: [bool; COUNT], things: usize) -> [Option<Rect>; COUNT] {
 
 pub fn wanted(s: &State) -> [bool; COUNT] {
     let c = &s.cfg;
-    [c.widget_clock, c.widget_calendar, c.widget_system, c.widget_music && s.media.is_some(), c.widget_ai && s.ai.is_some(), c.widget_todo]
+    [c.widget_clock, c.widget_calendar, c.widget_system, c.widget_music && s.media.is_some(), c.widget_ai && s.ai.is_some(), c.widget_todo, c.widget_weather]
 }
 
 pub fn draw(ui: &mut Ui, i: usize) {
@@ -75,7 +81,33 @@ pub fn draw(ui: &mut Ui, i: usize) {
         SYSTEM => ui.rings(),
         AI => ui.tokens(),
         TODO => ui.things(),
+        WEATHER => ui.sky(),
         _ => ui.player(),
+    }
+}
+
+/// Directly above the desktop, also while "Show desktop" has brought that to the front. `below`
+/// may lie in between.
+pub fn sink(hwnd: HWND, below: HWND) {
+    unsafe {
+        let holds_icons = |h: HWND| FindWindowExW(Some(h), None, w!("SHELLDLL_DefView"), None).is_ok();
+        let mut desktop = FindWindowW(w!("Progman"), None).ok().filter(|h| holds_icons(*h));
+        let mut last = None;
+        while desktop.is_none() {
+            let Ok(h) = FindWindowExW(None, last, w!("WorkerW"), None) else { break };
+            desktop = Some(h).filter(|h| holds_icons(*h));
+            last = Some(h);
+        }
+        let Some(desktop) = desktop else { return };
+        // The first window above it that counts; the taskbar may lie down there as well.
+        let taskbar = FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default();
+        let mut above = GetWindow(desktop, GW_HWNDPREV).ok();
+        while let Some(h) = above.filter(|h| *h == taskbar || *h == below || !IsWindowVisible(*h).as_bool()) {
+            above = GetWindow(h, GW_HWNDPREV).ok();
+        }
+        if above != Some(hwnd) {
+            let _ = SetWindowPos(hwnd, Some(above.unwrap_or(HWND_TOP)), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
 }
 
@@ -90,7 +122,7 @@ impl Board {
             let root = gfx.compositor.CreateContainerVisual()?;
             target.SetRoot(&root)?;
             let one = || Glass::new(gfx, rect(0.0, 0.0, SMALL, SMALL), Kind::Panel);
-            let glass = [one()?, one()?, one()?, one()?, one()?, one()?];
+            let glass = [one()?, one()?, one()?, one()?, one()?, one()?, one()?];
             for g in &glass {
                 root.Children()?.InsertAtTop(&g.root)?;
             }
@@ -124,7 +156,7 @@ impl Board {
     pub fn place(&mut self, screen: RECT, scale: f32, left: bool) {
         self.scale = scale;
         let px = |v: f32| (v * scale).round() as i32;
-        let (w, h) = (px(WIDE + 2.0 * EDGE), px(SMALL + 3.0 * LOW + todo_height(LINES) + 5.0 * GAP + 2.0 * EDGE));
+        let (w, h) = (px(WIDE + 2.0 * EDGE), px(SMALL + SKY + 3.0 * LOW + todo_height(LINES) + 6.0 * GAP + 2.0 * EDGE));
         let x = if left { screen.left } else { screen.right - w };
         unsafe {
             let _ = SetWindowPos(self.hwnd, None, x, screen.top + px(views::BAR), w, h, SWP_NOACTIVATE | SWP_NOZORDER);
@@ -133,28 +165,9 @@ impl Board {
         self.sink();
         self.dirty = [true; COUNT];
     }
-    /// Directly above the desktop, also while "Show desktop" has brought that to the front.
+    /// Directly above the desktop; only the live wallpaper is below it.
     pub fn sink(&self) {
-        unsafe {
-            let holds_icons = |h: HWND| FindWindowExW(Some(h), None, w!("SHELLDLL_DefView"), None).is_ok();
-            let mut desktop = FindWindowW(w!("Progman"), None).ok().filter(|h| holds_icons(*h));
-            let mut last = None;
-            while desktop.is_none() {
-                let Ok(h) = FindWindowExW(None, last, w!("WorkerW"), None) else { break };
-                desktop = Some(h).filter(|h| holds_icons(*h));
-                last = Some(h);
-            }
-            let Some(desktop) = desktop else { return };
-            // The first window above it that counts; the taskbar may lie down there as well.
-            let taskbar = FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default();
-            let mut above = GetWindow(desktop, GW_HWNDPREV).ok();
-            while let Some(h) = above.filter(|h| *h == taskbar || !IsWindowVisible(*h).as_bool()) {
-                above = GetWindow(h, GW_HWNDPREV).ok();
-            }
-            if above != Some(self.hwnd) {
-                let _ = SetWindowPos(self.hwnd, Some(above.unwrap_or(HWND_TOP)), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
-        }
+        sink(self.hwnd, crate::live::window());
     }
     pub fn moving(&self) -> bool {
         self.glass.iter().any(Glass::moving)
@@ -225,10 +238,10 @@ mod tests {
     fn widgets_close_up() {
         let p = places([true; COUNT], 0);
         assert_eq!(p[CALENDAR].unwrap().x, EDGE + SMALL + GAP);
-        assert_eq!(p[MUSIC].unwrap().bottom(), EDGE + SMALL + 3.0 * (LOW + GAP) + todo_height(1) + GAP);
-        let p = places([false, true, false, true, false, false], 0);
+        assert_eq!(p[MUSIC].unwrap().bottom(), EDGE + SMALL + SKY + GAP + 3.0 * (LOW + GAP) + todo_height(1) + GAP);
+        let p = places([false, true, false, true, false, false, false], 0);
         assert_eq!(p[CALENDAR].unwrap(), rect(EDGE, EDGE, SMALL, SMALL));
         assert_eq!(p[MUSIC].unwrap().y, EDGE + SMALL + GAP);
-        assert_eq!(places([false, false, true, false, false, false], 0)[SYSTEM].unwrap().y, EDGE);
+        assert_eq!(places([false, false, true, false, false, false, false], 0)[SYSTEM].unwrap().y, EDGE);
     }
 }

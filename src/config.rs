@@ -12,6 +12,8 @@ pub struct Config {
     pub take_keys: bool,
     /// Three and four fingers on the touchpad, as on a Mac.
     pub gestures: bool,
+    /// Two fingers tap twice. A right click with two fingers then waits a quarter of a second.
+    pub smart_zoom: bool,
     /// 60 Hz on battery, the fastest rate when plugged in.
     pub auto_refresh_rate: bool,
     /// Processor and memory on the bar.
@@ -70,7 +72,14 @@ pub struct Config {
     pub widget_music: bool,
     pub widget_ai: bool,
     pub widget_todo: bool,
+    pub widget_weather: bool,
     pub widgets_left: bool,
+    /// The town of the weather, and where it is. Nothing is sent before there is one.
+    pub weather_town: String,
+    pub weather_at: Option<[f32; 2]>,
+    pub fahrenheit: bool,
+    /// What moves over the wallpaper, one of `NAMES` in `live.rs`: 0 nothing, 1 the weather.
+    pub live: u8,
     /// The search box finds files by their names, too.
     pub find_files: bool,
     /// Where a web search goes; the words are added at the end.
@@ -103,6 +112,7 @@ impl Default for Config {
             replace_taskbar: true,
             take_keys: true,
             gestures: true,
+            smart_zoom: true,
             auto_refresh_rate: false,
             show_load: true,
             show_network: true,
@@ -135,7 +145,12 @@ impl Default for Config {
             widget_music: true,
             widget_ai: true,
             widget_todo: true,
+            widget_weather: true,
             widgets_left: false,
+            weather_town: String::new(),
+            weather_at: None,
+            fahrenheit: false,
+            live: crate::live::WEATHER,
             find_files: true,
             search_url: "https://www.google.com/search?q=".into(),
             pins: vec![],

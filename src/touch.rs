@@ -35,8 +35,12 @@ pub enum Gesture {
     Slide(f32),
     /// They are gone; how fast they were, per second.
     SlideEnd(f32),
+    /// Two fingers turn; true: clockwise.
+    Turn(bool),
+    /// Two fingers tap twice.
+    Twice,
 }
-pub const ALL: [Gesture; 6] = [Gesture::Down, Gesture::Pinch, Gesture::Spread, Gesture::Edge, Gesture::Tap3, Gesture::Tap4];
+pub const ALL: [Gesture; 8] = [Gesture::Down, Gesture::Pinch, Gesture::Spread, Gesture::Edge, Gesture::Tap3, Gesture::Tap4, Gesture::Twice, Gesture::Turn(true)];
 
 // ───── what the fingers mean ─────
 
@@ -151,6 +155,18 @@ impl Hand {
         g
     }
 
+    /// How far two fingers have turned around each other; 0 if they pinch.
+    fn turned(&self) -> f32 {
+        let [a, b] = self.fingers.as_slice() else { return 0.0 };
+        let way = |p: (f32, f32), q: (f32, f32)| (q.0 - p.0, q.1 - p.1);
+        let (was, is) = (way(a.from, b.from), way(a.at, b.at));
+        let (l, m) = (was.0.hypot(was.1), is.0.hypot(is.1));
+        if l < 0.1 || !(0.7..1.45).contains(&(m / l)) {
+            return 0.0;
+        }
+        (was.0 * is.1 - was.1 * is.0).atan2(was.0 * is.0 + was.1 * is.1)
+    }
+
     fn meaning(&self) -> Option<Gesture> {
         let n = self.fingers.len() as f32;
         let mid = |p: fn(&Finger) -> (f32, f32)| {
@@ -160,6 +176,7 @@ impl Hand {
         let (from, at) = (mid(|f| f.from), mid(|f| f.at));
         let (dx, dy) = (at.0 - from.0, at.1 - from.1);
         match self.fingers.len() {
+            2 if self.turned().abs() > 0.55 && dx.hypot(dy) < 0.12 => Some(Gesture::Turn(self.turned() > 0.0)),
             2 => (self.edge && dx < -SWIPE && dy.abs() < -dx * 0.5 && self.fingers.iter().all(|f| f.from.0 > 0.6)).then_some(Gesture::Edge),
             3 | 4 if dy > SWIPE && dy > dx.abs() * 1.7 => Some(Gesture::Down),
             4 | 5 if dx.hypot(dy) < 0.07 => {
@@ -182,6 +199,124 @@ impl Finger {
     }
 }
 
+// ───── two fingers, twice ─────
+
+/// A tap with two fingers is a right click, and Windows makes it at once. To tell two of them from
+/// one, the first is held back for a moment. In doubt it goes through: one pressed down, one from a
+/// mouse, one over a program Glide may not listen to.
+#[derive(Default)]
+struct Twice {
+    /// The touch there is, or the last one: most fingers, from when to when, whether it can be a tap.
+    most: usize,
+    began: u32,
+    ended: Option<u32>,
+    tap: bool,
+    /// Since when a click waits.
+    held: Option<u32>,
+    /// The button is down, and nobody was told.
+    down: bool,
+}
+const WAIT: u32 = 250;
+/// For one that is under way at the end of that.
+const LONGER: u32 = 450;
+
+#[derive(Debug, PartialEq)]
+enum Click {
+    Pass,
+    Keep,
+    Second,
+}
+
+impl Twice {
+    fn touch(&mut self, fingers: usize, moved: bool, pressed: bool, t: u32) {
+        match (fingers, self.ended) {
+            (0, None) => self.ended = Some(t),
+            (0, _) => {}
+            (n, ended) => {
+                if ended.is_some() || self.most == 0 {
+                    (self.most, self.began, self.ended, self.tap) = (0, t, None, true);
+                }
+                self.most = self.most.max(n);
+                self.tap &= !moved && !pressed;
+            }
+        }
+    }
+    /// It may still become a tap of two.
+    fn likely(&self, t: u32) -> bool {
+        self.tap && self.most == 2 && t.wrapping_sub(self.began) <= TAP + 100 && self.ended.is_none_or(|e| t.wrapping_sub(e) <= 150)
+    }
+    fn press(&mut self, t: u32) -> Click {
+        if !self.likely(t) {
+            return Click::Pass;
+        }
+        self.down = true;
+        match self.held.take() {
+            Some(h) if t.wrapping_sub(h) <= LONGER => Click::Second,
+            _ => {
+                self.held = Some(t);
+                Click::Keep
+            }
+        }
+    }
+    /// True: it belongs to one that was kept.
+    fn release(&mut self) -> bool {
+        std::mem::take(&mut self.down)
+    }
+    /// True: there was only one, so it counts now.
+    fn over(&mut self, t: u32) -> bool {
+        let Some(h) = self.held else { return false };
+        let age = t.wrapping_sub(h);
+        let coming = self.began.wrapping_sub(h) < LONGER && self.began != h && self.likely(t);
+        if age < WAIT || (coming && age < LONGER) {
+            return false;
+        }
+        self.held = None;
+        true
+    }
+    /// Nothing waits, and no tap is under way.
+    fn idle(&self, t: u32) -> bool {
+        self.held.is_none() && !self.down && !self.likely(t)
+    }
+}
+
+thread_local!(static TWICE: std::cell::RefCell<Twice> = Default::default());
+static SMART: AtomicBool = AtomicBool::new(false);
+
+/// Whether two taps are waited for.
+pub fn smart(on: bool) {
+    SMART.store(on, Ordering::SeqCst);
+}
+
+/// Only there while two fingers may be tapping, so the mouse is never slowed down.
+unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code >= 0 && matches!(w.0 as u32, WM_RBUTTONDOWN | WM_RBUTTONUP) {
+        let m = &*(l.0 as *const MSLLHOOKSTRUCT);
+        if m.dwExtraInfo != crate::keys::OURS {
+            let keep = TWICE.with_borrow_mut(|s| match w.0 as u32 {
+                WM_RBUTTONDOWN => match s.press(m.time) {
+                    Click::Pass => false,
+                    Click::Keep => true,
+                    Click::Second => {
+                        post(Msg::Touch(Gesture::Twice));
+                        true
+                    }
+                },
+                _ => s.release(),
+            });
+            if keep {
+                return LRESULT(1);
+            }
+        }
+    }
+    CallNextHookEx(None, code, w, l)
+}
+
+fn right_click() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let one = |f| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: f, dwExtraInfo: crate::keys::OURS, ..Default::default() } } };
+    unsafe { SendInput(&[one(MOUSEEVENTF_RIGHTDOWN), one(MOUSEEVENTF_RIGHTUP)], size_of::<INPUT>() as i32) };
+}
+
 // ───── what the touchpad says ─────
 
 const DIGITIZER: u16 = 0x0D;
@@ -199,6 +334,8 @@ struct Pad {
     want: usize,
     got: usize,
     touching: Vec<(u32, f32, f32)>,
+    /// It is pressed down, not only touched.
+    pressed: bool,
 }
 
 impl Pad {
@@ -226,7 +363,7 @@ impl Pad {
             let (x, y) = (of(0x30).next()?, of(0x31).next()?);
             let groups: Vec<u16> = of(0x30).map(|v| v.LinkCollection).collect();
             let width = (x.LogicalMax - x.LogicalMin) as f32;
-            (width > 0.0).then_some(Pad { groups, width, left: x.LogicalMin as f32, top: y.LogicalMin as f32, parsed, want: 0, got: 0, touching: vec![] })
+            (width > 0.0).then_some(Pad { groups, width, left: x.LogicalMin as f32, top: y.LogicalMin as f32, parsed, want: 0, got: 0, touching: vec![], pressed: false })
         }
     }
 
@@ -238,6 +375,10 @@ impl Pad {
             (HidP_GetUsageValue(HidP_Input, page, Some(group), usage, &mut v, data, report) == HIDP_STATUS_SUCCESS).then_some(v)
         };
         let count = value(DIGITIZER, 0, 0x54, report)? as usize;
+        let (mut buttons, mut n) = ([0u16; 8], 8);
+        if unsafe { HidP_GetUsages(HidP_Input, 0x09, None, buttons.as_mut_ptr(), &mut n, data, report) } == HIDP_STATUS_SUCCESS {
+            self.pressed = n > 0;
+        }
         if count == 0 && self.got >= self.want {
             // Nobody waits for this one. It says something only if it says that all are gone.
             let mut on = [0u16; 8];
@@ -307,6 +448,9 @@ fn listener() {
         // In eights of bytes, because the header in it wants to be aligned.
         let mut buf: Vec<u64> = vec![0; 128];
         let mut m = MSG::default();
+        // The hook for two taps, and its clock.
+        let mut ear: Option<HHOOK> = None;
+        const CLOCK: usize = 1;
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             if m.message == WM_INPUT {
                 let (input, head) = (HRAWINPUT(m.lParam.0 as _), size_of::<RAWINPUTHEADER>() as u32);
@@ -323,11 +467,33 @@ fn listener() {
                         let size = u32::from_ne_bytes(sizes[..4].try_into().unwrap()) as usize;
                         if let (Some(pad), true) = (pad, size > 0) {
                             for r in reports.chunks_exact_mut(size) {
-                                if let Some(g) = pad.report(r).and_then(|f| hand.frame(&f, m.time)) {
+                                let Some(f) = pad.report(r) else { continue };
+                                let g = hand.frame(&f, m.time);
+                                let likely = TWICE.with_borrow_mut(|s| {
+                                    s.touch(f.len(), hand.moved || hand.done, pad.pressed, m.time);
+                                    s.likely(m.time)
+                                });
+                                if likely && ear.is_none() && SMART.load(Ordering::SeqCst) {
+                                    ear = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), None, 0).ok();
+                                    SetTimer(Some(h), CLOCK, 15, None);
+                                }
+                                if let Some(g) = g {
                                     post(Msg::Touch(g));
                                 }
                             }
                         }
+                    }
+                }
+            }
+            if m.message == WM_TIMER && m.wParam.0 == CLOCK {
+                let (only, idle) = TWICE.with_borrow_mut(|s| (s.over(m.time), s.idle(m.time)));
+                if only {
+                    right_click();
+                }
+                if idle {
+                    let _ = KillTimer(Some(h), CLOCK);
+                    if let Some(e) = ear.take() {
+                        let _ = UnhookWindowsHookEx(e);
                     }
                 }
             }
@@ -535,6 +701,88 @@ mod tests {
         assert_eq!(one(&SHUT, &OPEN), [Gesture::Spread]);
         // Two fingers zoom, that is for the program below.
         assert_eq!(one(&OPEN[..2], &SHUT[..2]), []);
+    }
+    #[test]
+    fn two_fingers_turn() {
+        let around = |deg: f32, wide: f32| -> Vec<(f32, f32)> { [0.0f32, 180.0].iter().map(|a| ((a + deg).to_radians(), a)).map(|(r, _)| (0.5 + wide * r.cos(), 0.3 + wide * r.sin())).collect() };
+        // Down is the larger y, so this is clockwise. In steps, or the way would be straight.
+        let turn = |to: f32, wide: f32| {
+            let (mut h, mut t, mut out) = (Hand::default(), 0, vec![]);
+            for i in 0..=20 {
+                let k = i as f32 / 20.0;
+                let now: Vec<_> = around(to * k, 0.12 + (wide - 0.12) * k).iter().enumerate().map(|(i, p)| (i as u32, p.0, p.1)).collect();
+                out.extend(h.frame(&now, t));
+                t += 8;
+            }
+            out
+        };
+        assert_eq!(turn(70.0, 0.12), [Gesture::Turn(true)]);
+        assert_eq!(turn(-70.0, 0.12), [Gesture::Turn(false)]);
+        assert_eq!(turn(15.0, 0.12), []);
+        // That is zooming, with a hand that is not quite steady.
+        assert_eq!(turn(25.0, 0.3), []);
+    }
+    #[test]
+    fn one_tap_is_a_right_click_and_two_are_not() {
+        let tap = |s: &mut Twice, t: u32| {
+            s.touch(1, false, false, t);
+            s.touch(2, false, false, t + 8);
+            s.touch(0, false, false, t + 90);
+            let c = s.press(t + 95);
+            assert_eq!(s.release(), c != Click::Pass);
+            c
+        };
+        let mut s = Twice::default();
+        assert_eq!(tap(&mut s, 1000), Click::Keep);
+        assert!(!s.over(1200));
+        assert!(s.over(1350), "it waits no longer than that");
+        assert!(!s.over(1400), "one click is one click");
+        assert!(s.idle(1400));
+        // Two.
+        assert_eq!(tap(&mut s, 3000), Click::Keep);
+        assert_eq!(tap(&mut s, 3200), Click::Second);
+        assert!(!s.over(3600) && s.idle(3600));
+        // The second begins just before the time is over.
+        assert_eq!(tap(&mut s, 5000), Click::Keep);
+        s.touch(2, false, false, 5330);
+        assert!(!s.over(5350));
+        s.touch(0, false, false, 5400);
+        assert_eq!(s.press(5405), Click::Second);
+        s.release();
+        // Two that have nothing to do with each other.
+        assert_eq!(tap(&mut s, 7000), Click::Keep);
+        assert!(s.over(7400));
+        assert_eq!(tap(&mut s, 7600), Click::Keep);
+        assert!(s.over(8000));
+    }
+    /// In doubt the click of Windows goes through at once.
+    #[test]
+    fn every_other_right_click_is_left_alone() {
+        let mut s = Twice::default();
+        assert_eq!(s.press(50), Click::Pass); // a mouse
+        assert!(!s.release());
+        s.touch(2, false, true, 1000); // pressed down
+        assert_eq!(s.press(1010), Click::Pass);
+        s.touch(0, false, false, 1100);
+        s.touch(2, false, false, 2000); // rested first
+        assert_eq!(s.press(2600), Click::Pass);
+        s.touch(0, false, false, 2700);
+        s.touch(2, true, false, 3000); // scrolled
+        s.touch(0, false, false, 3100);
+        assert_eq!(s.press(3105), Click::Pass);
+        s.touch(1, false, false, 4000); // the corner for the right button
+        assert_eq!(s.press(4050), Click::Pass);
+        s.touch(0, false, false, 4060);
+        s.touch(2, false, false, 5000);
+        s.touch(0, false, false, 5080);
+        assert_eq!(s.press(5400), Click::Pass); // a mouse, soon after a tap
+        // A tap, then scrolling: the click is not lost.
+        s.touch(2, false, false, 6000);
+        s.touch(0, false, false, 6080);
+        assert_eq!(s.press(6085), Click::Keep);
+        s.release();
+        s.touch(2, true, false, 6200);
+        assert!(s.over(6340));
     }
     #[test]
     fn from_the_right_edge() {

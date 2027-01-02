@@ -76,7 +76,7 @@ The pictures above: `tools\pictures.ps1` takes them with invented data (`src/dem
 | **Control centre** | Wi-Fi, Bluetooth, refresh rate, dark mode, brightness, volume, power mode. The wheel over its icons changes the volume |
 | **Players** | in the clock panel, once more than one thing can play: YouTube in a browser, Spotify, VLC, each with its own play and pause |
 | **To do** | things to do on any day of the calendar, in the clock panel and as a widget; one with a time ("call mum 17:30") reminds you; kept in a file on your computer |
-| **Widgets** | clock, calendar, to do, battery/processor/memory/disk, music; on the desktop below all windows, painted only while the desktop can be seen |
+| **Widgets** | clock, calendar, to do, weather and what to wear for it, battery/processor/memory/disk, music; on the desktop below all windows, painted only while the desktop can be seen |
 | **Settings** | under the mark: dock size, magnifying, auto-hide, themes, colours, eight kinds of glass, the island, widgets, terminal profile, start with Windows |
 | **Clock** | player, timer, battery health and power draw, calendar |
 
@@ -105,12 +105,17 @@ For precision touchpads; not with `--try`. The switch is in the settings under *
 | two, in from the right edge | the clock panel |
 | three, tap | search |
 | four, tap | the clock panel |
+| two, tap twice | Smart zoom: the screen twice as large around the pointer, in every program. Move the pointer to see the rest; the same again, or any other gesture in this table that Glide reads, goes back |
+| two, turn | turns the picture in Quick Look (the file stays as it is), or a PDF in Edge |
 
 Up, and four fingers left and right, are done by Windows. For the others Glide reads the touchpad itself and switches off
 what Windows would do. What the touchpad was set to is written to `touchpad.txt` first and put back when Glide ends, by
 the same guard as the taskbar; a setting you change in the meantime stays yours.
 
 Should Glide break, the guard starts it again, unless that happens in its first minute. Ended by you, it stays ended.
+
+One tap with two fingers is a right click. To tell it from two, Glide lets it wait a quarter of a second; one that is pressed down,
+one from a mouse and one over a program that runs as administrator do not wait. `smart_zoom = false` in the settings file ends that.
 
 Windows itself has tapping to click, two fingers for the right button, scrolling and pinching to zoom.
 
@@ -313,6 +318,8 @@ Nothing is injected, no system file is touched, no administrator rights are need
 | `hint.rs`, `brain.rs` | what a message asks for; the small AI |
 | `chat.rs`, `hear.rs`, `voice.rs` | the talk with an AI; speaking to it; reading aloud |
 | `touch.rs` | the touchpad: its reports, what they mean, the settings of Windows |
+| `weather.rs`, `live.rs` | the weather and what to wear for it; the live wallpaper |
+| `zoom.rs` | smart zoom, with the magnifier of Windows |
 | `slides.rs` | the windows as pages, moved by three fingers |
 | `expose.rs` | the windows of one program side by side |
 | `lights.rs` | the round buttons on other windows |
@@ -394,14 +401,27 @@ It needs the Microsoft Visual C++ runtime, which most computers have.
 what it says ("You have a message from Mia, in WhatsApp"), and what on the to-do list is due. Answers of an AI are not read. It is off at
 first, and silent while *Do not disturb* is on or the screen is locked. *Mute voice* in the chat, or `mute` in the search, silences it at once.
 
+## Weather, and a live wallpaper
+
+Click the weather on the desktop, or type `weather` into the search, and type your town once. Glide shows how it is, the next hours and days,
+and **what to wear and take along**: an umbrella and from when, a raincoat if it is too windy for one, boots for snow, a warm coat and gloves, light
+clothes and water, sunscreen, lights in fog. Within an hour before rain or snow the island says so once. These are plain rules in `src/weather.rs`, no AI.
+
+The weather comes from [Open-Meteo](https://open-meteo.com/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), free for non-commercial use), every half an hour. What is sent there:
+the name you type, and then the middle of the town you chose, without an account or a key. Before you choose a town nothing is sent, and Glide does not ask Windows where you are.
+
+The **live wallpaper** moves over your own wallpaper: rain, snow, sun, stars, clouds, fog or a storm, as the weather of your town is now, or one that
+you choose at the bottom of the same panel. The mouse goes through it. It rests on battery, while a window fills the screen, while the screen is locked and when animations
+are off in Windows. On our laptop it took about 1% of one processor core, and of the graphics in the processor from almost nothing (stars) to about 20% (rain).
+
 ## Limits
 
 - Main screen only.
-- No three-finger drag: it and the three-finger swipes exclude each other. No dictionary on three fingers; no rotating.
+- No three-finger drag: it and the three-finger swipes exclude each other. No dictionary on three fingers.
 - How Explorer is told of new touchpad settings is not documented (found by the [WinRust](https://github.com/HuhDept/WinRust) project, Apache-2.0). If a Windows update changes it, Glide says so and the settings count from the next sign-in.
 - Windows has no way to ask a program for its menus. Glide reads the real ones of older programs. For VS Code and its relatives, Firefox, Chrome, Edge, Explorer, Files and the terminal it has its own lists, which press the standard shortcuts: changed shortcuts are not known, and commands without one are missing. Everything else gets File, Edit and Window.
 - Notification-area icons are not shown. The *Windows taskbar* tile brings the real one back while you need them.
-- No Alt+Tab, clipboard list, window previews, notifications or weather; Windows keeps those jobs.
+- No Alt+Tab, clipboard list, window previews or notifications; Windows keeps those jobs.
 - No names for screen readers yet.
 - While a program running as administrator is in front, Windows keeps the keys from Glide.
 
@@ -413,7 +433,7 @@ release is approved by hand by [lakmal-ya](https://github.com/lakmal-ya).
 
 **Privacy.** This program will not transfer any information to other networked systems unless specifically requested by the user or the
 person installing or operating it. What it shows is read on the computer and stays there. Online are only: a web search you start, the
-downloads of the small AI and of the speech program when you turn them on, and what you send to Claude.
+downloads of the small AI and of the speech program when you turn them on, what you send to Claude, and the weather of the town you chose.
 
 ## Licence
 

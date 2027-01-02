@@ -16,6 +16,7 @@ mod field;
 mod files;
 mod lens;
 mod lights;
+mod live;
 mod locks;
 mod genie;
 mod geo;
@@ -55,6 +56,8 @@ mod voice;
 mod watch;
 mod why;
 mod widgets;
+mod weather;
+mod zoom;
 
 use windows::core::*;
 use windows::Win32::Foundation::*;

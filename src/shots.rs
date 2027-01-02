@@ -80,7 +80,7 @@ const FILES: [&str; 14] = ["Holiday.jpg", "Report number 41 with a very long nam
 
 /// Name, which glass, and what is different from an ordinary day.
 type Case = (&'static str, usize, fn(&mut State));
-const CASES: [Case; 45] = [
+const CASES: [Case; 48] = [
     ("dock", DOCK, |_| {}),
     ("dock-pile", DOCK, |s| s.stack = files(14)),
     ("dock-folder", DOCK, |s| (s.stack, s.cfg.stack_look) = (files(14), 1)),
@@ -117,6 +117,13 @@ const CASES: [Case; 45] = [
     ("chat-listening", PANEL, |s| (s.panel, s.ear) = (Some(Panel::Chat), crate::hear::Now::Listening(0.7))),
     ("start-selected", PANEL, |s| (s.panel, s.query, s.query_width, s.picked, s.found) = (Some(Panel::Start), "ca".into(), 22.0, true, app::search("ca", &s.entries, &s.cfg))),
     ("start-ask", PANEL, |s| (s.panel, s.query, s.query_width, s.found) = (Some(Panel::Start), "is a tomato a fruit?".into(), 180.0, vec![app::Found::Ask(crate::chat::Who::Small), app::Found::Web, app::Found::Ask(crate::chat::Who::Claude)])),
+    ("weather", PANEL, |s| s.panel = Some(Panel::Weather)),
+    ("weather-no-town", PANEL, |s| (s.panel, s.weather, s.cfg.weather_at) = (Some(Panel::Weather), None, None)),
+    ("weather-towns", PANEL, |s| {
+        let town = |name: &str, more: &str| crate::weather::Town { name: name.into(), more: more.into(), at: [0.0; 2] };
+        (s.panel, s.town_draft, s.town_width, s.cfg.fahrenheit) = (Some(Panel::Weather), "Springfield".into(), 74.0, true);
+        s.towns = vec![town("Springfield", "Illinois, United States"), town("Springfield", "Missouri, United States"), town("Springfield", "Canterbury, New Zealand")];
+    }),
     ("memory", PANEL, |s| s.panel = Some(Panel::Memory)),
     ("clean-up", PANEL, |s| s.panel = Some(Panel::Calm)),
     ("activity", PANEL, |s| s.panel = Some(Panel::Activity)),

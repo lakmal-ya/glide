@@ -20,7 +20,9 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const CLASS: PCWSTR = w!("GlidePeek");
+pub const CLASS: PCWSTR = w!("GlidePeek");
+/// From the touchpad: a quarter of a turn, clockwise if `wParam` is not 0. The file stays as it is.
+pub const TURN: u32 = WM_APP + 2;
 const WAKE: u32 = WM_APP + 1;
 /// Slow files show the window empty after a moment.
 const SLOW: usize = 1;
@@ -236,6 +238,7 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             with(|p| p.show());
         }
         WAKE => with(|p| p.receive()),
+        TURN => with(|p| p.turn(w.0 != 0)),
         _ => return DefWindowProcW(h, m, w, l),
     }
     LRESULT(0)
@@ -249,6 +252,11 @@ fn with(f: impl FnOnce(&mut Peek)) {
             }
         }
     });
+}
+
+/// The size of the window for a picture.
+fn around(i: &Image, s: f32, (rw, rh): (f32, f32)) -> (f32, f32) {
+    ((i.w as f32 / s + 2.0).clamp(420.0, rw * 0.8), (i.h as f32 / s).clamp(120.0, rh * 0.78) + HEAD + FOOT)
 }
 
 impl Peek {
@@ -312,7 +320,7 @@ impl Peek {
                     let h = (self.rows.len() as f32 * self.cell.1 + HEAD + FOOT + 2.0 * MARGIN).clamp(220.0, TEXT.1.min(rh * 0.85));
                     (w, h)
                 }
-                Content::Picture(i) => (((i.w as f32) / s + 2.0).clamp(420.0, rw * 0.8), (i.h as f32 / s).clamp(120.0, rh * 0.78) + HEAD + FOOT),
+                Content::Picture(i) => around(i, s, (rw, rh)),
                 Content::Icon(_) => (420.0, 240.0),
             };
             self.got = Some(g);
@@ -321,6 +329,16 @@ impl Peek {
             }
             self.show();
         }
+    }
+
+    fn turn(&mut self, clockwise: bool) {
+        let Some(Got { content: Content::Picture(i), .. }) = &mut self.got else { return };
+        let new = i.turned(clockwise);
+        let old = std::mem::replace(i, new.clone());
+        self.gfx.drop_image(&old);
+        let (r, s) = (self.room(), self.scale());
+        self.size = around(&new, s, ((r.right - r.left) as f32 / s, (r.bottom - r.top) as f32 / s));
+        self.show();
     }
 
     /// Large pictures do not stay in memory.
@@ -456,6 +474,16 @@ mod tests {
         // Cut within a letter: fine in the middle of a file, not at its end.
         assert_eq!(text(b"a\xE0\xB6", false).as_deref(), Some("a"));
         assert_eq!(text(b"a\xE0\xB6", true), None);
+    }
+    #[test]
+    fn a_picture_turns() {
+        let px: Vec<u8> = (0..6u8).flat_map(|i| [i; 4]).collect();
+        let i = Image { w: 3, h: 2, px: std::sync::Arc::new(px), shape: crate::apps::Shape::Full };
+        let see = |i: &Image| (i.w, i.h, i.px.chunks(4).map(|p| p[0]).collect::<Vec<_>>());
+        // 0 1 2 / 3 4 5
+        assert_eq!(see(&i.turned(true)), (2, 3, vec![3, 0, 4, 1, 5, 2]));
+        assert_eq!(see(&i.turned(false)), (2, 3, vec![2, 5, 1, 4, 0, 3]));
+        assert_eq!(see(&i.turned(true).turned(false)), see(&i));
     }
     #[test]
     fn long_lines_are_broken() {

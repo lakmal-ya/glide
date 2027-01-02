@@ -108,6 +108,9 @@ pub enum Act {
     /// Speak instead of typing; and that, from the search.
     Mic,
     Talk,
+    /// The weather and the live wallpaper; one of the towns that were found; its name is typed.
+    Weather,
+    Town(usize),
     Lock,
     Sleep,
     /// Off, with everything that is open kept on the disk.
@@ -147,6 +150,11 @@ pub enum Opt {
     Music,
     Ai,
     Todo,
+    Weather,
+    /// Fahrenheit.
+    Degrees,
+    /// What moves over the wallpaper.
+    Live(u8),
     Side,
     StackView(u8),
     StackSort(u8),
@@ -1694,12 +1702,15 @@ impl Ui<'_, '_> {
         self.toggle(y + OPTION * 4.0, g, "Maximised apps fill the screen", c.fullscreen, set(Opt::FullScreen));
         self.toggle(y + OPTION * 5.0, g, "Round top corners of the screen", c.corners, set(Opt::Corners));
         self.toggle(y + OPTION * 6.0, g, "Coloured window buttons on the left", c.lights, set(Opt::Lights));
-        let g = self.group(PAD, g.bottom() + 10.0, OPTION * 7.0 + 8.0, "Desktop widgets");
+        let g = self.group(PAD, g.bottom() + 10.0, OPTION * 9.0 + 8.0, "On the desktop");
         let y = g.y + 4.0;
-        let all = [("Clock", c.widget_clock, Opt::Clock), ("Calendar", c.widget_calendar, Opt::Calendar), ("Battery, processor, memory, disk", c.widget_system, Opt::System), ("Music, while there is some", c.widget_music, Opt::Music), ("AI tokens", c.widget_ai, Opt::Ai), ("To do", c.widget_todo, Opt::Todo), ("On the left side", c.widgets_left, Opt::Side)];
-        for (i, (name, on, o)) in all.into_iter().enumerate() {
+        let all = [("Clock", c.widget_clock, Opt::Clock), ("Calendar", c.widget_calendar, Opt::Calendar), ("Battery, processor, memory, disk", c.widget_system, Opt::System), ("Music, while there is some", c.widget_music, Opt::Music), ("AI tokens", c.widget_ai, Opt::Ai), ("To do", c.widget_todo, Opt::Todo), ("Weather", c.widget_weather, Opt::Weather), ("On the left side", c.widgets_left, Opt::Side)];
+        for (i, (name, on, o)) in all.iter().copied().enumerate() {
             self.toggle(y + OPTION * i as f32, g, name, on, set(o));
         }
+        let y = y + OPTION * all.len() as f32;
+        self.p.text("Live wallpaper", rect(g.x + 14.0, y, 150.0, OPTION), 13.0, 400, Left, self.t.text);
+        self.chip(crate::live::NAMES[(c.live as usize).min(crate::live::NAMES.len() - 1)], rect(g.right() - 104.0, y + 4.0, 90.0, OPTION - 8.0), false, Act::Weather);
         let g = self.group(PAD, g.bottom() + 10.0, 4.0 * 44.0 + 14.0, "Themes");
         for (i, (name, glass, accent_of)) in THEMES.into_iter().enumerate() {
             let (w, h) = ((g.w - 28.0 - 8.0) / 2.0, 38.0);
@@ -1851,6 +1862,134 @@ impl Ui<'_, '_> {
             self.p.arc(mid, 25.0, v, 6.0, c);
             self.p.text(&format!("{:.0}", v * 100.0), rect(mid.0 - 25.0, 32.0, 50.0, 20.0), 14.0, 600, Center, self.t.text);
             self.p.text(name, rect(mid.0 - each / 2.0, 76.0, each, 18.0), 11.0, 500, Center, self.t.soft());
+        }
+    }
+
+    // ───── the weather ─────
+
+    fn tip(&self, t: &crate::weather::Tip, r: Rect, size: f32) {
+        self.p.text(t.picture, rect(r.x, r.y, r.h, r.h), size + 4.0, 400, Center, self.t.text);
+        let x = r.x + r.h + 6.0;
+        let w = self.p.width(&t.what, size, 600);
+        self.p.text(&t.what, rect(x, r.y, w + 2.0, r.h), size, 600, Left, self.t.text);
+        self.p.text(&t.why, rect(x + w + 8.0, r.y, r.right() - x - w - 8.0, r.h), size - 0.5, 400, Left, self.t.soft());
+    }
+
+    /// The widget: how it is, and the two things to think of.
+    pub fn sky(&mut self) {
+        let (w, h, s) = (crate::widgets::WIDE, crate::widgets::SKY, self.s);
+        self.hits.push((rect(0.0, 0.0, w, h), Act::Weather));
+        let now = crate::ai::now();
+        let Some(k) = s.weather.as_ref().filter(|k| !k.stale(now)) else {
+            self.p.text("⛅", rect(16.0, 0.0, 60.0, h), 38.0, 400, Center, self.t.text);
+            let (a, b) = match s.cfg.weather_at {
+                None => ("Weather", "Click here and type your town"),
+                Some(_) if s.weather_note.is_empty() => (s.cfg.weather_town.as_str(), "Asking for the weather…"),
+                Some(_) => (s.cfg.weather_town.as_str(), "No weather now. It is tried again"),
+            };
+            self.p.text(a, rect(92.0, h / 2.0 - 23.0, w - 104.0, 22.0), 15.0, 600, Left, self.t.text);
+            self.p.text(b, rect(92.0, h / 2.0, w - 104.0, 20.0), 13.0, 400, Left, self.t.soft());
+            return;
+        };
+        let sky = crate::weather::sky(k.code);
+        self.p.text(sky.picture(k.day), rect(12.0, 8.0, 54.0, 48.0), 34.0, 400, Center, self.t.text);
+        let deg = crate::weather::degrees(k.temp, s.cfg.fahrenheit);
+        self.p.text(&deg, rect(72.0, 8.0, 86.0, 48.0), 33.0, 600, Left, self.t.text);
+        let x = 72.0 + self.p.width(&deg, 33.0, 600) + 12.0;
+        self.p.text(&s.cfg.weather_town, rect(x, 12.0, w - x - 14.0, 20.0), 13.5, 600, Left, self.t.text);
+        self.p.text(sky.name(), rect(x, 31.0, w - x - 14.0, 18.0), 12.0, 400, Left, self.t.soft());
+        for (i, t) in k.tips(now, s.cfg.fahrenheit, crate::app::time_text).iter().take(2).enumerate() {
+            self.tip(t, rect(14.0, 61.0 + 27.0 * i as f32, w - 26.0, 26.0), 12.5);
+        }
+    }
+
+    pub fn weather(&mut self) {
+        let s = self.s;
+        let (now, f) = (crate::ai::now(), s.cfg.fahrenheit);
+        let wide = 2.0 * COLUMN + PAD;
+        let deg = |c| crate::weather::degrees(c, f);
+        let time = crate::app::time_text;
+        let mut y = PAD;
+        if let Some(k) = s.weather.as_ref().filter(|k| !k.stale(now)) {
+            let sky = crate::weather::sky(k.code);
+            self.p.text(sky.picture(k.day), rect(PAD, y, 84.0, 76.0), 56.0, 400, Center, self.t.text);
+            self.p.text(&deg(k.temp), rect(PAD + 96.0, y, 150.0, 76.0), 52.0, 600, Left, self.t.text);
+            let x = PAD + 96.0 + self.p.width(&deg(k.temp), 52.0, 600) + 18.0;
+            self.p.text(sky.name(), rect(x, y + 15.0, 200.0, 24.0), 17.0, 600, Left, self.t.text);
+            self.p.text(&format!("Feels like {}  ·  wind {:.0} km/h", deg(k.feels), k.wind), rect(x, y + 39.0, 260.0, 20.0), 13.0, 400, Left, self.t.soft());
+            self.p.text(&s.cfg.weather_town, rect(PAD + 380.0, y + 15.0, wide - 380.0, 24.0), 17.0, 600, Right, self.t.text);
+            self.p.text(&format!("at {}", time(k.clock(k.read))), rect(PAD + 380.0, y + 39.0, wide - 380.0, 20.0), 13.0, 400, Right, self.t.soft());
+            y += 84.0;
+            let tips = k.tips(now, f, time);
+            self.p.text("What to wear and take along", rect(PAD + 4.0, y, wide, 22.0), 12.0, 600, Left, self.t.soft());
+            let c = rect(PAD, y + 24.0, wide, TIP * tips.len() as f32 + 10.0);
+            self.card(c);
+            for (i, t) in tips.iter().enumerate() {
+                self.tip(t, rect(c.x + 10.0, c.y + 5.0 + TIP * i as f32, c.w - 20.0, TIP), 14.0);
+            }
+            y = c.bottom() + 8.0;
+            let column = |i: usize, n: usize, y: f32| rect(PAD + 6.0 + (wide - 12.0) / n as f32 * i as f32, y, (wide - 12.0) / n as f32, COLUMN_HIGH);
+            let chance = |v: u8| if v >= 20 { format!("{v}%") } else { String::new() };
+            self.card(rect(PAD, y, wide, COLUMN_HIGH));
+            for (i, h) in k.ahead(now, 10).enumerate() {
+                let r = column(i, 10, y);
+                let name = if i == 0 { "Now".into() } else { time(k.clock(h.at)).replace(":00", "") };
+                self.p.text(&name, rect(r.x, r.y + 8.0, r.w, 18.0), 11.5, 500, Center, self.t.soft());
+                self.p.text(crate::weather::sky(h.code).picture(h.day), rect(r.x, r.y + 27.0, r.w, 28.0), 19.0, 400, Center, self.t.text);
+                self.p.text(&chance(h.chance), rect(r.x, r.y + 54.0, r.w, 15.0), 10.5, 600, Center, self.t.accent);
+                self.p.text(&deg(h.temp), rect(r.x, r.y + 70.0, r.w, 20.0), 14.0, 600, Center, self.t.text);
+            }
+            y += COLUMN_HIGH + 8.0;
+            self.card(rect(PAD, y, wide, COLUMN_HIGH));
+            for (i, d) in k.days.iter().take(6).enumerate() {
+                let r = column(i, 6, y);
+                let name = if i == 0 { "Today" } else { ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][k.weekday(d.at)] };
+                self.p.text(name, rect(r.x, r.y + 8.0, r.w, 18.0), 11.5, 500, Center, self.t.soft());
+                self.p.text(crate::weather::sky(d.code).picture(true), rect(r.x, r.y + 27.0, r.w, 28.0), 19.0, 400, Center, self.t.text);
+                self.p.text(&chance(d.chance), rect(r.x, r.y + 54.0, r.w, 15.0), 10.5, 600, Center, self.t.accent);
+                self.p.text(&deg(d.high), rect(r.x, r.y + 70.0, r.w / 2.0 - 3.0, 20.0), 14.0, 600, Right, self.t.text);
+                self.p.text(&deg(d.low), rect(r.mid().0 + 3.0, r.y + 70.0, r.w / 2.0, 20.0), 14.0, 400, Left, self.t.soft());
+            }
+            y += COLUMN_HIGH + 8.0;
+        }
+        self.p.text("Your town", rect(PAD + 4.0, y, wide, 22.0), 12.0, 600, Left, self.t.soft());
+        let r = rect(PAD, y + 24.0, wide, 38.0);
+        self.p.fill(r, 11.0, self.t.text.a(0.08));
+        let t = rect(r.x + 14.0, r.y, r.w - 28.0, r.h);
+        let len = s.town_width.min(t.w);
+        if s.town_draft.is_empty() {
+            let hint = if s.cfg.weather_at.is_some() { "Another town: type its name and press Enter" } else { "Type its name and press Enter" };
+            self.p.text(hint, rect(t.x + 5.0, t.y, t.w, t.h), 14.0, 400, Left, self.t.text.a(0.38));
+        } else {
+            let fits = s.town_width <= t.w;
+            self.picked(rect(t.x, t.y + 9.0, len, t.h - 18.0));
+            self.p.text(&s.town_draft, if fits { rect(t.x, t.y, t.w + 8.0, t.h) } else { t }, 14.0, 400, if fits { Left } else { Right }, self.t.text);
+        }
+        self.p.fill(rect(t.x + len + 1.0, r.y + 10.0, 1.6, r.h - 20.0), 0.8, self.t.accent);
+        y = r.bottom() + 4.0;
+        for (i, town) in s.towns.iter().enumerate() {
+            let r = rect(PAD, y + TIP * i as f32, wide, TIP);
+            if self.hit(r, Act::Town(i)) || i == 0 {
+                self.p.fill(r, 9.0, self.t.text.a(0.07));
+            }
+            self.p.text(&town.name, rect(r.x + 14.0, r.y, 220.0, r.h), 13.5, 600, Left, self.t.text);
+            self.p.text(&town.more, rect(r.x + 240.0, r.y, r.w - 254.0, r.h), 13.0, 400, Right, self.t.soft());
+        }
+        y += TIP * s.towns.len() as f32;
+        let note = if s.weather_note.is_empty() { "The weather is from Open-Meteo.com. Only the town is sent there, nothing else." } else { &s.weather_note };
+        self.p.text(note, rect(PAD + 4.0, y + 1.0, wide - 90.0, 22.0), 12.0, 400, Left, if s.weather_note.is_empty() { self.t.soft() } else { WARN });
+        for (i, name) in ["°C", "°F"].into_iter().enumerate() {
+            let r = rect(PAD + wide - 76.0 + 40.0 * i as f32, y + 1.0, 36.0, 22.0);
+            let on = (i == 1) == f;
+            // The one that is on already does nothing.
+            self.chip(name, r, on, if on { Act::Weather } else { Act::Set(Opt::Degrees) });
+        }
+        y += 30.0;
+        self.p.text("Live wallpaper: moves over your own wallpaper, and rests on battery", rect(PAD + 4.0, y, wide, 22.0), 12.0, 600, Left, self.t.soft());
+        let names = crate::live::NAMES;
+        let each = (wide + 5.0) / names.len() as f32;
+        for (i, name) in names.into_iter().enumerate() {
+            self.chip(name, rect(PAD + each * i as f32, y + 24.0, each - 5.0, 30.0), s.cfg.live as usize == i, Act::Set(Opt::Live(i as u8)));
         }
     }
 
@@ -2555,6 +2694,17 @@ pub fn wrap(text: &str, most: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
     lines
 }
 
+/// A line in the panel of the weather, and the height of its hours and days.
+const TIP: f32 = 32.0;
+const COLUMN_HIGH: f32 = 98.0;
+fn sky_height(s: &State) -> f32 {
+    let now = crate::ai::now();
+    let known = s.weather.as_ref().filter(|k| !k.stale(now)).map_or(0.0, |k| {
+        84.0 + 24.0 + TIP * k.tips(now, false, crate::app::time_text).len() as f32 + 10.0 + 8.0 + 2.0 * (COLUMN_HIGH + 8.0)
+    });
+    PAD + known + 24.0 + 38.0 + 4.0 + TIP * s.towns.len() as f32 + 30.0 + 24.0 + 30.0 + PAD
+}
+
 pub fn panel_size(s: &State) -> Option<(f32, f32)> {
     Some(match (&s.panel, &s.toast) {
         (Some(Panel::Home), _) => (PAD + 336.0 + 16.0 + 252.0 + PAD, PAD + 124.0 + 8.0 + 88.0 + 8.0 + 84.0 + todo_height(home_rows(s).0) + players_height(s) + PAD),
@@ -2575,11 +2725,12 @@ pub fn panel_size(s: &State) -> Option<(f32, f32)> {
         }
         (Some(Panel::Downloads), _) => shelf_size(s),
         (Some(Panel::Quick), _) => (372.0, PAD + 62.0 * 3.0 + 6.0 + ROW * 2.0 + 8.0 + 48.0 + 32.0 + 12.0),
-        (Some(Panel::Settings), _) => (2.0 * COLUMN + 3.0 * PAD, 524.0 + if s.light { 9.0 } else { 8.0 } * OPTION),
+        (Some(Panel::Settings), _) => (2.0 * COLUMN + 3.0 * PAD, 842.0),
         (Some(Panel::Activity), _) => (2.0 * COLUMN + 3.0 * PAD, 12.0 + 24.0 + ACTIVITY + PAD),
         (Some(Panel::Network), _) => (2.0 * COLUMN + 3.0 * PAD, NETWORK),
         (Some(Panel::Calm), _) => (2.0 * COLUMN + 3.0 * PAD, 12.0 + 24.0 + 8.0 + OPTION * crate::calm::KINDS.len() as f32 + PAD),
         (Some(Panel::Chat), _) => CHAT,
+        (Some(Panel::Weather), _) => (2.0 * COLUMN + 3.0 * PAD, sky_height(s)),
         (Some(Panel::Memory), _) => (2.0 * COLUMN + 3.0 * PAD, WHY + 12.0 + 24.0 + 62.0 + LINE * (crate::memory::SHOWN + IDLE) as f32 + 10.0 + 10.0 + 24.0 + 8.0 + PAD),
         (Some(Panel::System), _) => (240.0, 12.0 + SYSTEM.iter().map(|i| if i.is_some() { LINE } else { 9.0 }).sum::<f32>()),
         (None, _) => return None,
@@ -2598,6 +2749,7 @@ pub fn panel_kind(s: &State) -> u32 {
         (Some(Panel::Memory), _) => 7,
         (Some(Panel::Calm), _) => 10,
         (Some(Panel::Chat), _) => 12,
+        (Some(Panel::Weather), _) => 13,
         (Some(Panel::Downloads), _) => 11 + 1000 * shelf_view(s) as u32 + 10_000 * s.stack_dirs.len() as u32,
         (Some(Panel::Activity), _) => 8,
         (Some(Panel::Network), _) => 9,

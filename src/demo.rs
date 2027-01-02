@@ -18,7 +18,7 @@ pub fn on() -> bool {
 
 /// What is true on this computer stays out.
 pub fn stops(m: &Msg) -> bool {
-    on() && matches!(m, Msg::Media(..) | Msg::Mute(..) | Msg::Net(_) | Msg::Ai(_) | Msg::Watch(_) | Msg::Alert(..) | Msg::Say(_) | Msg::Bin(_))
+    on() && matches!(m, Msg::Media(..) | Msg::Mute(..) | Msg::Net(_) | Msg::Ai(_) | Msg::Watch(_) | Msg::Alert(..) | Msg::Say(_) | Msg::Bin(_) | Msg::Weather(..) | Msg::Towns(..))
 }
 
 pub fn apps(all: Vec<Entry>) -> Vec<Entry> {
@@ -54,6 +54,9 @@ pub fn fill(s: &mut State) {
         weekly: Some(Limit { percent: 41.0, resets: now + 300_000 }),
         asked: now - 60,
     }));
+    s.cfg.weather_town = "Springfield".into();
+    s.cfg.weather_at = Some([0.0, 0.0]);
+    s.weather = Some(Box::new(crate::weather::invented(now)));
     let program = |name: &str, down: u64, up: u64, open: usize, blocked: bool| Program { key: name.into(), name: name.into(), files: vec![format!("C:\\Demo\\{name}.exe")], down: down << 20, up: up << 20, open, blocked };
     let place = |ip: [u8; 4], count: usize, who: &[&str]| Place { country: crate::geo::lookup(&std::net::Ipv4Addr::from(ip).to_ipv6_mapped().octets()), count, programs: who.iter().map(|w| w.to_string()).collect() };
     let device = |name: &str, last: u8, ago: i64| Device { name: name.into(), ip: format!("192.0.2.{last}"), mac: format!("02:00:00:00:00:{last:02x}"), last: now - ago };

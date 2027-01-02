@@ -108,6 +108,7 @@ pub enum After {
     Draw,
     Room,
     Widgets,
+    Live,
     Folder,
     Theme,
     Glass,
@@ -124,7 +125,8 @@ pub enum After {
 pub fn after(o: Opt) -> After {
     match o {
         Opt::Size(_) | Opt::AutoHide | Opt::FullScreen => After::Room,
-        Opt::Clock | Opt::Calendar | Opt::System | Opt::Music | Opt::Ai | Opt::Todo | Opt::Side => After::Widgets,
+        Opt::Clock | Opt::Calendar | Opt::System | Opt::Music | Opt::Ai | Opt::Todo | Opt::Weather | Opt::Degrees | Opt::Side => After::Widgets,
+        Opt::Live(_) => After::Live,
         Opt::StackView(_) | Opt::StackSort(_) => After::Folder,
         Opt::Accent(_) => After::Theme,
         Opt::Glass(_) | Opt::Theme(_) => After::Glass,
@@ -141,7 +143,7 @@ pub fn after(o: Opt) -> After {
 
 /// Is there any widget for the desktop?
 pub fn widgets(c: &Config) -> bool {
-    c.widget_clock || c.widget_calendar || c.widget_system || c.widget_music || c.widget_ai || c.widget_todo
+    c.widget_clock || c.widget_calendar || c.widget_system || c.widget_music || c.widget_ai || c.widget_todo || c.widget_weather
 }
 
 /// Change the settings. `Login` is not in them: Windows keeps that one.
@@ -168,6 +170,9 @@ pub fn change(c: &mut Config, o: Opt) {
         Opt::Music => c.widget_music ^= true,
         Opt::Ai => c.widget_ai ^= true,
         Opt::Todo => c.widget_todo ^= true,
+        Opt::Weather => c.widget_weather ^= true,
+        Opt::Degrees => c.fahrenheit ^= true,
+        Opt::Live(i) => c.live = i,
         Opt::Side => c.widgets_left ^= true,
         Opt::StackView(i) => c.stack_view = i,
         Opt::StackSort(i) => c.stack_sort = i,
@@ -298,10 +303,11 @@ mod tests {
         }
     }
 
-    const ALL: [Opt; 40] = [
+    const ALL: [Opt; 43] = [
         Opt::Size(0), Opt::Magnify, Opt::AutoHide, Opt::FullScreen, Opt::Corners, Opt::Genie, Opt::Lights, Opt::Nap, Opt::Ready, Opt::Light, Opt::Load,
         Opt::Net, Opt::Tell, Opt::Clock, Opt::Calendar, Opt::System, Opt::Music, Opt::Ai, Opt::Todo, Opt::Side, Opt::StackView(9), Opt::StackSort(9), Opt::StackLook(1),
         Opt::Accent(5), Opt::Glass(9), Opt::Island, Opt::Profile(3), Opt::Font(1), Opt::Keys, Opt::Gestures, Opt::Login, Opt::Remember, Opt::Size(2), Opt::Font(-1), Opt::Again, Opt::Suggest, Opt::Brain, Opt::Speak, Opt::Hear, Opt::Theme(2),
+        Opt::Weather, Opt::Degrees, Opt::Live(3),
     ];
 
     /// 2026-12: the switch of the to-do list did nothing until the next start.
@@ -315,13 +321,14 @@ mod tests {
             let same = |f: fn(&Config) -> String| f(&old) == f(&new);
             // Whatever changes a widget has to reach the widgets, and so on.
             let expect = |now: bool, a: After| assert!(now || after(o) == a, "{o:?}: {:?} instead of {a:?}", after(o));
-            expect(same(|c| format!("{:?}", (c.widget_clock, c.widget_calendar, c.widget_system, c.widget_music, c.widget_ai, c.widget_todo, c.widgets_left))), After::Widgets);
+            expect(same(|c| format!("{:?}", (c.widget_clock, c.widget_calendar, c.widget_system, c.widget_music, c.widget_ai, c.widget_todo, c.widget_weather, c.fahrenheit, c.widgets_left))), After::Widgets);
+            expect(same(|c| c.live.to_string()), After::Live);
             expect(same(|c| format!("{:?}", (c.dock_size, c.autohide, c.fullscreen))), After::Room);
             expect(same(|c| format!("{:?}", (&c.terminal_theme, c.terminal_font, &c.terminal_shell, c.terminal_ready))), After::Terminal);
             expect(same(|c| format!("{:?}", (c.stack_view, c.stack_sort))), After::Folder);
             expect(same(|c| format!("{:?}", (c.nap, c.remember))), if o == Opt::Nap { After::Nap } else { After::Remember });
             // A second click takes it back.
-            if !matches!(o, Opt::Size(_) | Opt::StackView(_) | Opt::StackSort(_) | Opt::StackLook(_) | Opt::Accent(_) | Opt::Glass(_) | Opt::Theme(_) | Opt::Profile(_) | Opt::Font(_)) {
+            if !matches!(o, Opt::Size(_) | Opt::StackView(_) | Opt::StackSort(_) | Opt::StackLook(_) | Opt::Accent(_) | Opt::Glass(_) | Opt::Theme(_) | Opt::Profile(_) | Opt::Font(_) | Opt::Live(_)) {
                 change(&mut new, o);
                 assert_eq!(new, old, "{o:?} twice");
             }
@@ -330,9 +337,9 @@ mod tests {
 
     #[test]
     fn one_widget_is_enough_for_the_desktop() {
-        let none = Config { widget_clock: false, widget_calendar: false, widget_system: false, widget_music: false, widget_ai: false, widget_todo: false, ..Config::default() };
+        let none = Config { widget_clock: false, widget_calendar: false, widget_system: false, widget_music: false, widget_ai: false, widget_todo: false, widget_weather: false, ..Config::default() };
         assert!(!widgets(&none));
-        for o in [Opt::Clock, Opt::Calendar, Opt::System, Opt::Music, Opt::Ai, Opt::Todo] {
+        for o in [Opt::Clock, Opt::Calendar, Opt::System, Opt::Music, Opt::Ai, Opt::Todo, Opt::Weather] {
             let mut c = none.clone();
             change(&mut c, o);
             assert!(widgets(&c), "{o:?}");
